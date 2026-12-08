@@ -323,11 +323,14 @@ func (s *usageInflightWriteState) noteWrite(n int, header http.Header, padding b
 
 func (s *usageInflightWriteState) snapshotLocked() service.UsageInflightSnapshot {
 	snap := s.snap
+	// 口径选择：
+	//   - 解析器未挂载或已永久放弃 → bytes/4 旧口径；
+	//   - 已见到至少一个完整非空事件 → 用解析值（可为 0，表示首字前只算输入），
+	//     避免外壳字节先虚高再随首个 delta 骤降；
+	//   - 尚未见到任何完整事件 → 外壳字节极少，继续用 bytes/4 无害。
 	snap.OutputTokens = s.bytes / 4
-	// 流式解析器有信号时用解析值替换 bytes/4（外壳字节会导致流式明显虚高）；
-	// 无信号或解析已放弃时保持 bytes/4 旧口径。
-	if est := s.stream.estimate(); est > 0 {
-		snap.OutputTokens = est
+	if stream := s.stream; stream != nil && !stream.overflow && stream.sawEvent {
+		snap.OutputTokens = stream.estimate()
 	}
 	snap.FirstTokenMs = s.first
 	ctx := s.requestCtx
@@ -1090,13 +1093,26 @@ func (w *usageInflightWriter) Unwrap() http.ResponseWriter { return w.ResponseWr
 
 func (w *usageInflightWriter) Write(data []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(data)
-	w.state.note(n, w.Header(), isSSEKeepaliveComment(data), data)
+	// 只统计真正写出去的字节：短写时未写出的部分不参与流式解析。
+	if n > len(data) {
+		n = len(data)
+	}
+	if n > 0 {
+		written := data[:n]
+		w.state.note(n, w.Header(), isSSEKeepaliveComment(written), written)
+	}
 	return n, err
 }
 
 func (w *usageInflightWriter) WriteString(data string) (int, error) {
 	n, err := w.ResponseWriter.WriteString(data)
-	w.state.noteString(n, w.Header(), isSSEKeepaliveComment(data), data)
+	if n > len(data) {
+		n = len(data)
+	}
+	if n > 0 {
+		written := data[:n]
+		w.state.noteString(n, w.Header(), isSSEKeepaliveComment(written), written)
+	}
 	return n, err
 }
 
