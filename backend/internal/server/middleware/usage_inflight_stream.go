@@ -74,6 +74,60 @@ func newUsageInflightStreamParser() *usageInflightStreamParser {
 	return &usageInflightStreamParser{}
 }
 
+// usageInflightFirstWriteLooksSSE 判断首个写入内容是否以 SSE 帧开头。
+// 跳过前导空白后检查 data:/event:/id:/retry: 字段行或注释行（冒号开头）；
+// 只用于 noteWrite 的首写惰性检测，命中即挂解析器。非 SSE 的 JSON 正文
+// 以 '{'/'[' 开头，不会误命中。
+func usageInflightFirstWriteLooksSSE[T ~string | ~[]byte](data T) bool {
+	start := 0
+	for start < len(data) && usageInflightSSESpaceByte(data[start]) {
+		start++
+	}
+	if start >= len(data) {
+		return false
+	}
+	rest := data[start:]
+	if rest[0] == ':' {
+		return true
+	}
+	return usageInflightHasBytePrefix(rest, "data:") ||
+		usageInflightHasBytePrefix(rest, "event:") ||
+		usageInflightHasBytePrefix(rest, "id:") ||
+		usageInflightHasBytePrefix(rest, "retry:")
+}
+
+// usageInflightHasNonSpaceByte 报告写入内容里是否存在非空白字节：
+// 纯空白写入不足以对「是否流式」下结论，首写检测会推迟到下一个写入。
+func usageInflightHasNonSpaceByte[T ~string | ~[]byte](data T) bool {
+	for i := 0; i < len(data); i++ {
+		if !usageInflightSSESpaceByte(data[i]) {
+			return true
+		}
+	}
+	return false
+}
+
+func usageInflightSSESpaceByte(b byte) bool {
+	switch b {
+	case ' ', '\t', '\r', '\n':
+		return true
+	default:
+		return false
+	}
+}
+
+func usageInflightHasBytePrefix[T ~string | ~[]byte](data T, prefix string) bool {
+	if len(data) < len(prefix) {
+		return false
+	}
+	for i := 0; i < len(prefix); i++ {
+		if data[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
 // feedBytes 处理一次响应写入分片（任意切分、任意大小）。
 // 分片可能跨越行边界，由 pending 缓冲组帧；事件以空行提交。
 func (p *usageInflightStreamParser) feedBytes(chunk []byte) {
@@ -102,15 +156,14 @@ func (p *usageInflightStreamParser) noteStreamString(chunk string) {
 
 // drain 逐行消费 pending，直到行不完整为止。稳态下每 chunk 只做若干次
 // IndexByte 扫描；pending 尾部切片复用底层数组，零分配。
+//
+// 上限只约束「尾部未完成的行」，不约束单次写入大小：上游/代理一次吐 20KB
+// 合法多行 SSE 时必须逐行消费，不能因为写入大就整体放弃。
 func (p *usageInflightStreamParser) drain() {
-	if len(p.pending) > usageInflightStreamPendingLimit {
-		p.abandon()
-		return
-	}
 	for {
 		idx := bytes.IndexByte(p.pending, '\n')
 		if idx < 0 {
-			return
+			break
 		}
 		line := p.pending[:idx]
 		p.pending = p.pending[idx+1:]
@@ -119,12 +172,19 @@ func (p *usageInflightStreamParser) drain() {
 			return
 		}
 	}
+	// 只剩尾部未完成的行：只有这一行自己超限才放弃（单行/单事件约束）。
+	if len(p.pending) > usageInflightStreamPendingLimit {
+		p.abandon()
+	}
 }
 
 func (p *usageInflightStreamParser) handleLine(line []byte) {
 	if n := len(line); n > 0 && line[n-1] == '\r' {
 		line = line[:n-1]
 	}
+	// 容忍帧前导空白（部分代理会加缩进）：字段名前的空白不参与匹配，
+	// data 值本身的前导空格仍按 SSE 规范只剥一个。
+	line = bytes.TrimLeft(line, " \t")
 	if len(line) == 0 {
 		// 空行 = 事件边界，提交当前累计的 data。
 		p.commitEvent()

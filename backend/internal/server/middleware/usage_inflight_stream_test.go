@@ -212,3 +212,96 @@ func TestUsageInflightStreamParserCrossChunkFrame(t *testing.T) {
 	snap := state.snapshotLocked()
 	require.Equal(t, 42, snap.OutputTokens, "跨 chunk 事件组帧后真实 usage 仍应生效")
 }
+
+// 单次写入 20KB、包含数百行合法 SSE：drain 必须先逐行消费，
+// 不能因为「一次写入大」就整体放弃（pending 上限只约束尾部未完成的行）。
+func TestUsageInflightStreamParserLargeMultiLineWrite(t *testing.T) {
+	var b strings.Builder
+	const lineCount = 300
+	for i := 0; i < lineCount; i++ {
+		b.WriteString(`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"abcd"}}` + "\n\n")
+	}
+	body := b.String()
+	require.Greater(t, len(body), 20<<10, "构造的单次写入应超过旧上限")
+	state := feedSSE(t, len(body), body) // 一次性写入 20KB+
+	require.False(t, state.stream.overflow, "多行大写不应触发 abandon")
+
+	snap := state.snapshotLocked()
+	require.Equal(t, lineCount*len("abcd")/4, snap.OutputTokens,
+		"逐行消费后文本口径应正常生效")
+}
+
+// 单行 20KB（无换行）：尾部未完成行超限才 abandon，回退 bytes/4。
+func TestUsageInflightStreamParserSingleHugeLineAbandons(t *testing.T) {
+	line := "data: " + strings.Repeat("a", 20<<10)
+	state := feedSSE(t, len(line), line)
+	require.True(t, state.stream.overflow, "单行超限应放弃解析")
+
+	snap := state.snapshotLocked()
+	require.Equal(t, state.bytes/4, snap.OutputTokens, "放弃后回退 bytes/4 旧口径")
+}
+
+// 1) 的验收：请求体 {"stream":true} + Accept: application/json + 响应首帧
+// data: {...} → 首写惰性检测必须挂上解析器（旧的请求侧判断会漏掉这类客户端）。
+func TestUsageInflightStreamLazyDetectFromBodyAndFirstFrame(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	body := `{"model":"gpt-4o","messages":[{"role":"user","content":"hi"}],"stream":true}`
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(body))
+	// OpenAI 兼容客户端常见组合：Accept 不是 SSE。
+	c.Request.Header.Set("Accept", "application/json")
+
+	state := &usageInflightWriteState{
+		ginCtx: c,
+		snap: service.UsageInflightSnapshot{
+			RequestID: "req-lazy-sse",
+			StartedAt: time.Now(),
+		},
+	}
+	// 请求侧判断不命中 → 不提前创建解析器。
+	require.Nil(t, state.stream)
+
+	// 响应头也不是 SSE（个别代理只回 application/json），但首帧是 data:。
+	header := http.Header{}
+	header.Set("Content-Type", "application/json")
+	chunk := []byte(`data: {"type":"message_delta","delta":{},"usage":{"output_tokens":33}}` + "\n\n")
+	state.note(len(chunk), header, false, chunk)
+
+	require.NotNil(t, state.stream, "首帧 data: 必须触发惰性挂载")
+	snap := state.snapshotLocked()
+	require.Equal(t, 33, snap.OutputTokens, "惰性挂载后真实 usage 应生效")
+}
+
+// 4) Content-Type: text/event-stream 但首帧尚未到达：不 panic；
+// 响应头已声明 SSE，首写（即便是空白）即可挂解析器，后续帧正常解析。
+func TestUsageInflightStreamHeaderOnlyBeforeFirstFrame(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request.Header.Set("Accept", "application/json")
+
+	state := &usageInflightWriteState{
+		ginCtx: c,
+		snap: service.UsageInflightSnapshot{
+			RequestID: "req-header-only",
+			StartedAt: time.Now(),
+		},
+	}
+	header := http.Header{}
+	header.Set("Content-Type", "text/event-stream")
+
+	// 首个写入只有空白（尚未出帧）：响应头命中即可挂解析器，不 panic，
+	// 且尚无任何信号时估算保持 bytes/4（此处为 0）。
+	state.note(2, header, false, []byte("  "))
+	require.NotNil(t, state.stream, "响应头声明 SSE 时首写即可挂解析器")
+	snap := state.snapshotLocked()
+	require.Equal(t, 0, snap.OutputTokens, "首帧未到达时不应凭空产出 token")
+
+	// 第二个写入到达真实帧：正常解析出真实 usage。
+	chunk := []byte(`data: {"type":"message_delta","delta":{},"usage":{"output_tokens":7}}` + "\n\n")
+	state.note(len(chunk), header, false, chunk)
+	snap = state.snapshotLocked()
+	require.Equal(t, 7, snap.OutputTokens)
+}

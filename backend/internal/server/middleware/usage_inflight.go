@@ -204,16 +204,19 @@ type usageInflightWriteState struct {
 	// stream 流式输出解析器：识别上游真实 usage 与输出文本，压低 SSE 外壳
 	// 带来的 OutputTokens 虚高。仅在 note（请求 goroutine，持 mu）写入、
 	// snapshotLocked（持 mu）读取；nil 表示非流式或解析已放弃。
-	stream      *usageInflightStreamParser
-	first       *int
-	done        chan struct{}
-	doneOnce    sync.Once
-	closed      bool
-	persisted   bool
-	dirty       bool
-	nextFlushAt time.Time
-	sweeper     *usageInflightSweeper
-	mu          sync.Mutex
+	stream *usageInflightStreamParser
+	// streamDetectSettled 首写惰性检测是否已给出结论：首个非空白写入
+	// 判定一次（SSE 帧/响应头命中则挂解析器，否则确定非流式），之后不再判定。
+	streamDetectSettled bool
+	first               *int
+	done                chan struct{}
+	doneOnce            sync.Once
+	closed              bool
+	persisted           bool
+	dirty               bool
+	nextFlushAt         time.Time
+	sweeper             *usageInflightSweeper
+	mu                  sync.Mutex
 
 	// Sweeper-owned scheduling metadata (protected exclusively by sweeper.mu).
 	// heapPos is 1-based: 0 means not currently in sweeper.heap, pos >= 1 means
@@ -274,11 +277,41 @@ func (s *usageInflightWriteState) noteWrite(n int, header http.Header, padding b
 		}
 	}
 	s.bytes += n
-	if s.stream != nil {
+	switch {
+	case s.stream != nil:
 		if byteData != nil {
 			s.stream.noteStreamBytes(byteData)
 		} else {
 			s.stream.noteStreamString(stringData)
+		}
+	case !s.streamDetectSettled:
+		// 首写惰性检测：请求侧判定（?stream=true / Accept: text/event-stream）
+		// 覆盖不到「stream:true 写在 JSON body 里、Accept: application/json」的
+		// OpenAI 兼容客户端。这里在首个非空白写入判定一次：响应头是
+		// text/event-stream，或写入内容以 SSE 帧开头（data:/event:/id:/retry:/
+		// 注释冒号），任一命中就挂上解析器；纯空白写入不给出结论，推迟到下个写入。
+		// 注意只看响应头与内容，不看 snap.Stream——后者可能被心跳写入提前置真。
+		looksSSE := strings.Contains(strings.ToLower(header.Get("Content-Type")), "text/event-stream")
+		var meaningful bool
+		if byteData != nil {
+			meaningful = usageInflightHasNonSpaceByte(byteData)
+			looksSSE = looksSSE || usageInflightFirstWriteLooksSSE(byteData)
+		} else {
+			meaningful = usageInflightHasNonSpaceByte(stringData)
+			looksSSE = looksSSE || usageInflightFirstWriteLooksSSE(stringData)
+		}
+		if looksSSE {
+			s.stream = newUsageInflightStreamParser()
+			s.snap.Stream = true
+			if byteData != nil {
+				s.stream.noteStreamBytes(byteData)
+			} else {
+				s.stream.noteStreamString(stringData)
+			}
+		}
+		if meaningful {
+			// 首个有效写入已判定完毕（命中则挂解析器，未命中确定非流式）。
+			s.streamDetectSettled = true
 		}
 	}
 	sweeper := s.sweeper
