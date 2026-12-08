@@ -142,10 +142,10 @@
               v-if="item.upstream_kind === 'newapi' && item.wallet_balance != null"
               class="tabular-nums text-gray-500 dark:text-dark-400"
             >{{ formatMoney(item.wallet_balance, item.unit) }}</span>
-            <span v-else-if="item.unlimited" class="text-gray-500 dark:text-dark-400">{{ t('admin.upstreamMonitor.wallet.unlimited') }}</span>
             <span v-else-if="item.balance !== null" class="tabular-nums text-gray-500 dark:text-dark-400">
-              {{ formatMoney(item.balance, item.unit) }}
+              {{ formatMoney(item.balance, item.unit) }}<template v-if="item.unlimited"> ({{ t('admin.upstreamMonitor.wallet.unlimited') }})</template>
             </span>
+            <span v-else-if="item.unlimited" class="text-gray-500 dark:text-dark-400">{{ t('admin.upstreamMonitor.wallet.unlimited') }}</span>
           </button>
         </div>
       </section>
@@ -644,7 +644,7 @@
                 {{ t('admin.upstreamMonitor.wallet.accountWallet') }}: {{ formatMoney(selected.wallet_balance, selected.unit) }}
               </template>
               <template v-else>
-                {{ t('admin.upstreamMonitor.wallet.keyQuota') }}: {{ selected.unlimited ? t('admin.upstreamMonitor.wallet.unlimited') : selected.balance === null ? '—' : formatMoney(selected.balance, selected.unit) }}
+                {{ t('admin.upstreamMonitor.wallet.keyQuota') }}: {{ selected.balance === null ? '—' : formatMoney(selected.balance, selected.unit) }}
               </template>
               <template v-if="selected.wallet_balance == null && selected.wallet_status === 'forbidden'">
                 · {{ t('admin.upstreamMonitor.wallet.unauthorized') }}
