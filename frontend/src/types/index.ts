@@ -1903,6 +1903,9 @@ export interface UsageLog {
   // 计费模式
   billing_mode?: string | null
 
+  // 在途请求：true 表示这一行还没结束，actual_cost 是预留金额而非最终价格
+  inflight?: boolean
+
   created_at: string
 
   user?: User
@@ -2320,6 +2323,8 @@ export interface UsageQueryParams {
   timezone?: string
   sort_by?: string
   sort_order?: 'asc' | 'desc'
+  // 只返回还未结束（在途）的请求，用于「在途请求」面板
+  inflight_only?: boolean
 }
 
 // ==================== Account Usage Statistics ====================

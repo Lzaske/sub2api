@@ -182,6 +182,28 @@
       </div>
 
       <template v-if="activeTab === 'usage'">
+        <InflightUsagePanel
+          :open="inflightOpen"
+          :total="inflightTotal"
+          :shown="inflightRows.length"
+          :loading="inflightLoading"
+          :loaded="inflightLoaded"
+          :has-more="inflightHasMore"
+          :error="inflightError"
+          @toggle="toggleInflight"
+          @refresh="loadInflight(false)"
+          @more="loadMoreInflight"
+        >
+          <UsageTable
+            flat
+            :data="inflightRows"
+            :loading="inflightLoading"
+            :columns="inflightColumns"
+            :show-account-billing="false"
+            :show-upstream-endpoint="false"
+          />
+        </InflightUsagePanel>
+
         <UsageTable
           :data="usageLogs"
           :loading="loading"
@@ -235,6 +257,7 @@ import Select, { type SelectOption } from '@/components/common/Select.vue'
 import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import UsageStatsCards from '@/components/admin/usage/UsageStatsCards.vue'
 import UsageTable from '@/components/admin/usage/UsageTable.vue'
+import InflightUsagePanel from '@/components/admin/usage/InflightUsagePanel.vue'
 import ModelDistributionChart from '@/components/charts/ModelDistributionChart.vue'
 import GroupDistributionChart from '@/components/charts/GroupDistributionChart.vue'
 import EndpointDistributionChart from '@/components/charts/EndpointDistributionChart.vue'
@@ -471,6 +494,43 @@ const loadLogs = async () => {
   }
 }
 
+// 在途请求：只挂在折叠面板里，单独拉一份还没结束的请求。
+const inflightOpen = ref(false)
+const inflightRows = ref<UsageLog[]>([])
+const inflightLoading = ref(false)
+const inflightLoaded = ref(false)
+const inflightError = ref('')
+const inflightPage = ref(1)
+const inflightTotal = ref(0)
+const inflightHasMore = computed(() => inflightRows.value.length < inflightTotal.value)
+let inflightGeneration = 0
+const loadInflight = async (append = false) => {
+  const generation = ++inflightGeneration
+  const page = append ? inflightPage.value + 1 : 1
+  inflightLoading.value = true
+  inflightError.value = ''
+  try {
+    const res = await usageAPI.query({ ...buildUsageListParams(page, 10), page, page_size: 10, inflight_only: true })
+    if (generation !== inflightGeneration) return
+    const items = res.items || []
+    inflightRows.value = append ? inflightRows.value.concat(items) : items
+    inflightTotal.value = res.total || 0
+    inflightPage.value = page
+    inflightLoaded.value = true
+  } catch (error) {
+    if (generation !== inflightGeneration) return
+    inflightError.value = t('usage.inflightLoadFailed')
+    console.error('Failed to load inflight usage:', error)
+  } finally {
+    if (generation === inflightGeneration) inflightLoading.value = false
+  }
+}
+const loadMoreInflight = () => { if (!inflightLoading.value && inflightHasMore.value) void loadInflight(true) }
+const toggleInflight = () => {
+  inflightOpen.value = !inflightOpen.value
+  if (inflightOpen.value) void loadInflight(false)
+}
+
 const loadStats = async () => {
   const seq = ++statsReqSeq
   usageStats.value = null
@@ -554,6 +614,7 @@ const applyFilters = () => {
   void loadModelStats()
   void loadChartData()
   resetErrorRows()
+  if (inflightOpen.value) void loadInflight(false)
 }
 
 const refreshData = () => {
@@ -762,6 +823,10 @@ const toggleableColumns = computed(() => allColumns.value.filter((col) => !ALWAY
 const visibleColumns = computed(() =>
   allColumns.value.filter((col) => ALWAYS_VISIBLE.includes(col.key) || !hiddenColumns.has(col.key))
 )
+
+// 在途表格只显示关键列，避免空列占位。
+const INFLIGHT_COLUMN_KEYS = ['api_key', 'model', 'endpoint', 'group', 'stream', 'cost', 'latency', 'created_at']
+const inflightColumns = computed(() => allColumns.value.filter((col) => INFLIGHT_COLUMN_KEYS.includes(col.key)))
 const isColumnVisible = (key: string) => !hiddenColumns.has(key)
 const toggleColumn = (key: string) => {
   if (hiddenColumns.has(key)) hiddenColumns.delete(key)

@@ -123,6 +123,27 @@
         </UsageFilters>
 
         <div v-show="activeTab === 'usage'" class="overflow-hidden rounded-b-2xl">
+          <InflightUsagePanel
+            :open="inflightOpen"
+            :total="inflightTotal"
+            :shown="inflightRows.length"
+            :loading="inflightLoading"
+            :loaded="inflightLoaded"
+            :has-more="inflightHasMore"
+            :error="inflightError"
+            @toggle="toggleInflight"
+            @refresh="loadInflight(false)"
+            @more="loadMoreInflight"
+          >
+            <UsageTable
+              flat
+              :data="inflightRows"
+              :loading="inflightLoading"
+              :columns="inflightColumns"
+              :show-account-billing="true"
+              :show-upstream-endpoint="true"
+            />
+          </InflightUsagePanel>
           <UsageTable
             flat
             :data="usageLogs"
@@ -195,6 +216,7 @@ import { resolveUsageRequestType, requestTypeToLegacyStream } from '@/utils/usag
 import AppLayout from '@/components/layout/AppLayout.vue'; import Pagination from '@/components/common/Pagination.vue'; import Select from '@/components/common/Select.vue'; import DateRangePicker from '@/components/common/DateRangePicker.vue'
 import UsageStatsCards from '@/components/admin/usage/UsageStatsCards.vue'; import UsageFilters from '@/components/admin/usage/UsageFilters.vue'
 import UsageTable from '@/components/admin/usage/UsageTable.vue'; import UsageExportProgress from '@/components/admin/usage/UsageExportProgress.vue'
+import InflightUsagePanel from '@/components/admin/usage/InflightUsagePanel.vue'
 import UserTokenRanking from '@/components/admin/usage/UserTokenRanking.vue'
 import UsageCleanupDialog from '@/components/admin/usage/UsageCleanupDialog.vue'
 import UserBalanceHistoryModal from '@/components/admin/user/UserBalanceHistoryModal.vue'
@@ -398,6 +420,43 @@ const loadLogs = async () => {
     if(!c.signal.aborted) { usageLogs.value = res.items; pagination.total = res.total }
   } catch (error: any) { if(error?.name !== 'AbortError') console.error('Failed to load usage logs:', error) } finally { if(abortController === c) loading.value = false }
 }
+
+// 在途请求：单独拉一份还没结束的请求，只挂在折叠面板里。
+const inflightOpen = ref(false)
+const inflightRows = ref<AdminUsageLog[]>([])
+const inflightLoading = ref(false)
+const inflightLoaded = ref(false)
+const inflightError = ref('')
+const inflightPage = ref(1)
+const inflightTotal = ref(0)
+const inflightHasMore = computed(() => inflightRows.value.length < inflightTotal.value)
+let inflightGeneration = 0
+const loadInflight = async (append = false) => {
+  const generation = ++inflightGeneration
+  const page = append ? inflightPage.value + 1 : 1
+  inflightLoading.value = true
+  inflightError.value = ''
+  try {
+    const res = await adminAPI.usage.list({ ...buildUsageListParams(page, 10, false), page, page_size: 10, inflight_only: true })
+    if (generation !== inflightGeneration) return
+    const items = res.items || []
+    inflightRows.value = append ? inflightRows.value.concat(items) : items
+    inflightTotal.value = res.total || 0
+    inflightPage.value = page
+    inflightLoaded.value = true
+  } catch (error) {
+    if (generation !== inflightGeneration) return
+    inflightError.value = t('usage.inflightLoadFailed')
+    console.error('Failed to load inflight usage:', error)
+  } finally {
+    if (generation === inflightGeneration) inflightLoading.value = false
+  }
+}
+const loadMoreInflight = () => { if (!inflightLoading.value && inflightHasMore.value) void loadInflight(true) }
+const toggleInflight = () => {
+  inflightOpen.value = !inflightOpen.value
+  if (inflightOpen.value) void loadInflight(false)
+}
 const loadStats = async (force = false) => {
   const seq = ++statsReqSeq
   endpointStatsLoading.value = true
@@ -522,6 +581,7 @@ const applyFilters = () => {
   invalidateModelStatsCache()
   loadLogs()
   loadStats()
+  if (inflightOpen.value) void loadInflight(false)
   loadModelStats(modelDistributionSource.value, true)
   loadChartData()
   errPage.value = 1
@@ -670,6 +730,12 @@ const visibleColumns = computed(() =>
   allColumns.value.filter(col =>
     ALWAYS_VISIBLE.includes(col.key) || !hiddenColumns.has(col.key)
   )
+)
+
+// 在途表格只显示关键列，避免空列占位。
+const INFLIGHT_COLUMN_KEYS = ['user', 'account', 'model', 'group', 'stream', 'cost', 'latency', 'created_at', 'request_id']
+const inflightColumns = computed(() =>
+  allColumns.value.filter(col => INFLIGHT_COLUMN_KEYS.includes(col.key))
 )
 
 const isColumnVisible = (key: string) => !hiddenColumns.has(key)

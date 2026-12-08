@@ -283,6 +283,11 @@ func (h *UsageHandler) List(c *gin.Context) {
 		SortOrder: c.DefaultQuery("sort_order", "desc"),
 	}
 
+	if userInflightOnly(c) {
+		writeUserInflightOnly(c, parsed.Filters)
+		return
+	}
+
 	records, result, err := h.usageService.ListWithFilters(c.Request.Context(), params, parsed.Filters)
 	if err != nil {
 		response.ErrorFrom(c, err)
