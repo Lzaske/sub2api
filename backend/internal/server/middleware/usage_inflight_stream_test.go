@@ -217,7 +217,7 @@ func TestUsageInflightStreamParserHugePendingLineDropped(t *testing.T) {
 	state := feedSSE(t, 1024, strings.Repeat("a", 64<<10+4096)+"\n\n")
 	snap := state.snapshotLocked()
 	require.False(t, state.stream.overflow, "单行超限不应永久放弃整流")
-	require.Nil(t, state.stream.pending, "丢弃该行后应释放行缓冲")
+	require.Empty(t, state.stream.pending, "丢弃该行后应释放行缓冲")
 	require.Equal(t, state.bytes/4, snap.OutputTokens, "无非空事件时保持旧口径")
 }
 
