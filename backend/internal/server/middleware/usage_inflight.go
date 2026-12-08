@@ -86,6 +86,9 @@ func trackUsageInflight(c *gin.Context) func() {
 		done:        make(chan struct{}),
 		nextFlushAt: now.Add(usageInflightInitialDelay),
 	}
+	if usageInflightStream(c) {
+		state.stream = newUsageInflightStreamParser()
+	}
 	c.Writer = &usageInflightWriter{ResponseWriter: c.Writer, state: state}
 
 	// 即使未配置 store 也必须挂 writer 与 AfterFunc，确保取消时关闭 state.done。
@@ -192,12 +195,16 @@ func usageInflightInputTokens(c *gin.Context) int {
 }
 
 type usageInflightWriteState struct {
-	ginCtx      *gin.Context
-	requestCtx  context.Context
-	userID      int64
-	requestID   string
-	snap        service.UsageInflightSnapshot
-	bytes       int
+	ginCtx     *gin.Context
+	requestCtx context.Context
+	userID     int64
+	requestID  string
+	snap       service.UsageInflightSnapshot
+	bytes      int
+	// stream 流式输出解析器：识别上游真实 usage 与输出文本，压低 SSE 外壳
+	// 带来的 OutputTokens 虚高。仅在 note（请求 goroutine，持 mu）写入、
+	// snapshotLocked（持 mu）读取；nil 表示非流式或解析已放弃。
+	stream      *usageInflightStreamParser
 	first       *int
 	done        chan struct{}
 	doneOnce    sync.Once
@@ -223,7 +230,20 @@ type usageInflightWriteState struct {
 // padding 为真表示这次写的是网关自己的 SSE 注释心跳（见 isSSEKeepaliveComment）。
 // 它由心跳 goroutine 写出，所以这里不读 header；它也不是上游的输出，不记首字、
 // 不计字节。否则上游一个字没回的请求会显示成「首字 10 秒、每秒 0.3 个 token」。
-func (s *usageInflightWriteState) note(n int, header http.Header, padding bool) {
+//
+// data 是本次写入的原始内容，供流式输出解析器增量识别真实 usage / 输出文本；
+// 解析在锁内完成但只做单遍扫描与 gjson 快筛，异常输入静默回退 bytes/4 口径。
+func (s *usageInflightWriteState) note(n int, header http.Header, padding bool, data []byte) {
+	s.noteWrite(n, header, padding, data, "")
+}
+
+// noteString 是 note 的字符串入口，避免 WriteString 路径上 []byte(data)
+// 转换的每 chunk 临时堆分配。
+func (s *usageInflightWriteState) noteString(n int, header http.Header, padding bool, data string) {
+	s.noteWrite(n, header, padding, nil, data)
+}
+
+func (s *usageInflightWriteState) noteWrite(n int, header http.Header, padding bool, byteData []byte, stringData string) {
 	if s == nil || n <= 0 {
 		return
 	}
@@ -254,6 +274,13 @@ func (s *usageInflightWriteState) note(n int, header http.Header, padding bool) 
 		}
 	}
 	s.bytes += n
+	if s.stream != nil {
+		if byteData != nil {
+			s.stream.noteStreamBytes(byteData)
+		} else {
+			s.stream.noteStreamString(stringData)
+		}
+	}
 	sweeper := s.sweeper
 	s.mu.Unlock()
 	if wakeSweeper && sweeper != nil {
@@ -264,6 +291,11 @@ func (s *usageInflightWriteState) note(n int, header http.Header, padding bool) 
 func (s *usageInflightWriteState) snapshotLocked() service.UsageInflightSnapshot {
 	snap := s.snap
 	snap.OutputTokens = s.bytes / 4
+	// 流式解析器有信号时用解析值替换 bytes/4（外壳字节会导致流式明显虚高）；
+	// 无信号或解析已放弃时保持 bytes/4 旧口径。
+	if est := s.stream.estimate(); est > 0 {
+		snap.OutputTokens = est
+	}
 	snap.FirstTokenMs = s.first
 	ctx := s.requestCtx
 	if s.ginCtx != nil {
@@ -1025,13 +1057,13 @@ func (w *usageInflightWriter) Unwrap() http.ResponseWriter { return w.ResponseWr
 
 func (w *usageInflightWriter) Write(data []byte) (int, error) {
 	n, err := w.ResponseWriter.Write(data)
-	w.state.note(n, w.Header(), isSSEKeepaliveComment(data))
+	w.state.note(n, w.Header(), isSSEKeepaliveComment(data), data)
 	return n, err
 }
 
 func (w *usageInflightWriter) WriteString(data string) (int, error) {
 	n, err := w.ResponseWriter.WriteString(data)
-	w.state.note(n, w.Header(), isSSEKeepaliveComment(data))
+	w.state.noteString(n, w.Header(), isSSEKeepaliveComment(data), data)
 	return n, err
 }
 
