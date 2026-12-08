@@ -324,12 +324,12 @@ func (s *usageInflightWriteState) noteWrite(n int, header http.Header, padding b
 func (s *usageInflightWriteState) snapshotLocked() service.UsageInflightSnapshot {
 	snap := s.snap
 	// 口径选择：
-	//   - 解析器未挂载或已永久放弃 → bytes/4 旧口径；
+	//   - 解析器未挂载 → bytes/4 旧口径；
 	//   - 已见到至少一个完整非空事件 → 用解析值（可为 0，表示首字前只算输入），
 	//     避免外壳字节先虚高再随首个 delta 骤降；
 	//   - 尚未见到任何完整事件 → 外壳字节极少，继续用 bytes/4 无害。
 	snap.OutputTokens = s.bytes / 4
-	if stream := s.stream; stream != nil && !stream.overflow && stream.sawEvent {
+	if stream := s.stream; stream != nil && stream.sawEvent {
 		snap.OutputTokens = stream.estimate()
 	}
 	snap.FirstTokenMs = s.first
