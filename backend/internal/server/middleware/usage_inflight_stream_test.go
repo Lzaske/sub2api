@@ -170,11 +170,26 @@ func TestUsageInflightStreamParserResponsesAPI(t *testing.T) {
 }
 
 func TestUsageInflightStreamParserFallbackOnGarbage(t *testing.T) {
-	// 非 SSE 二进制 / 畸形 JSON：解析器放弃，估算回退 bytes/4 旧口径。
-	state := feedSSE(t, 64, "\x00\x01\x02garbage-binary-payload\n\n", "not-json\n\n")
+	// 非 SSE 二进制 / 畸形输入：首写惰性检测判定非流式，不挂解析器，
+	// 估算回退 bytes/4 旧口径。
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+
+	state := &usageInflightWriteState{
+		ginCtx: c,
+		snap: service.UsageInflightSnapshot{
+			RequestID: "req-garbage",
+			StartedAt: time.Now(),
+		},
+	}
+	garbage := []byte("\x00\x01\x02garbage-binary-payload\n\n")
+	state.note(len(garbage), http.Header{}, false, garbage)
+	require.Nil(t, state.stream, "首写不是 SSE 帧时不应挂解析器")
+
 	snap := state.snapshotLocked()
 	require.Equal(t, state.bytes/4, snap.OutputTokens,
-		"解析失败时必须回退 bytes/4 旧口径")
+		"解析器未挂载时必须保持 bytes/4 旧口径")
 }
 
 func TestUsageInflightStreamParserNonStreamUnaffected(t *testing.T) {
@@ -196,12 +211,14 @@ func TestUsageInflightStreamParserNonStreamUnaffected(t *testing.T) {
 	require.Equal(t, 100, snap.OutputTokens, "非流式路径保持 bytes/4 口径")
 }
 
-func TestUsageInflightStreamParserHugePendingAbandons(t *testing.T) {
-	// 超长行超出 pending 上限：放弃解析，估算回退 bytes/4，不 panic、不膨胀内存。
+func TestUsageInflightStreamParserHugePendingLineDropped(t *testing.T) {
+	// 单独一行超出组帧上限：只丢这一行，不放弃整流；无非空事件时
+	// 估算保持 bytes/4 旧口径，且应释放行缓冲、不膨胀内存。
 	state := feedSSE(t, 1024, strings.Repeat("a", 64<<10+4096)+"\n\n")
 	snap := state.snapshotLocked()
-	require.Equal(t, state.bytes/4, snap.OutputTokens, "超限后回退旧口径")
-	require.Nil(t, state.stream.pending, "放弃后应释放行缓冲")
+	require.False(t, state.stream.overflow, "单行超限不应永久放弃整流")
+	require.Nil(t, state.stream.pending, "丢弃该行后应释放行缓冲")
+	require.Equal(t, state.bytes/4, snap.OutputTokens, "无非空事件时保持旧口径")
 }
 
 func TestUsageInflightStreamParserCrossChunkFrame(t *testing.T) {
@@ -231,14 +248,14 @@ func TestUsageInflightStreamParserLargeMultiLineWrite(t *testing.T) {
 		"逐行消费后文本口径应正常生效")
 }
 
-// 单行 20KB（无换行）：尾部未完成行超限才 abandon，回退 bytes/4。
-func TestUsageInflightStreamParserSingleHugeLineAbandons(t *testing.T) {
-	line := "data: " + strings.Repeat("a", 20<<10)
+// 单行 20KB 一次性到达（含换行）：整行跳过，后续事件仍正常解析。
+func TestUsageInflightStreamParserSingleHugeLineDropsOnly(t *testing.T) {
+	line := "data: " + strings.Repeat("a", 20<<10) + "\n\n"
 	state := feedSSE(t, len(line), line)
-	require.True(t, state.stream.overflow, "单行超限应放弃解析")
+	require.False(t, state.stream.overflow, "单行超限不应放弃整流")
 
 	snap := state.snapshotLocked()
-	require.Equal(t, state.bytes/4, snap.OutputTokens, "放弃后回退 bytes/4 旧口径")
+	require.Equal(t, state.bytes/4, snap.OutputTokens, "被跳过的行不产生信号，保持旧口径")
 }
 
 // 1) 的验收：请求体 {"stream":true} + Accept: application/json + 响应首帧
@@ -273,8 +290,9 @@ func TestUsageInflightStreamLazyDetectFromBodyAndFirstFrame(t *testing.T) {
 	require.Equal(t, 33, snap.OutputTokens, "惰性挂载后真实 usage 应生效")
 }
 
-// 4) Content-Type: text/event-stream 但首帧尚未到达：不 panic；
-// 响应头已声明 SSE，首写（即便是空白）即可挂解析器，后续帧正常解析。
+// 4) Content-Type: text/event-stream 但完整首帧尚未到达：不 panic；
+// 响应头已声明 SSE，首写即可挂解析器。首个完整事件出现前仍用 bytes/4，
+// 出现后立即切到解析值。
 func TestUsageInflightStreamHeaderOnlyBeforeFirstFrame(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	recorder := httptest.NewRecorder()
@@ -292,16 +310,172 @@ func TestUsageInflightStreamHeaderOnlyBeforeFirstFrame(t *testing.T) {
 	header := http.Header{}
 	header.Set("Content-Type", "text/event-stream")
 
-	// 首个写入只有空白（尚未出帧）：响应头命中即可挂解析器，不 panic，
-	// 且尚无任何信号时估算保持 bytes/4（此处为 0）。
-	state.note(2, header, false, []byte("  "))
+	// 首个写入是 200 字节的不完整帧前缀（无换行）：响应头已声明 SSE，
+	// 首写即可挂解析器；尚无完整事件，估算仍走 bytes/4 = 200/4 = 50。
+	full := []byte(`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"` +
+		strings.Repeat("a", 400) + `"}}` + "\n\n")
+	require.Greater(t, len(full), 200)
+	prefix := full[:200]
+	state.note(len(prefix), header, false, prefix)
 	require.NotNil(t, state.stream, "响应头声明 SSE 时首写即可挂解析器")
-	snap := state.snapshotLocked()
-	require.Equal(t, 0, snap.OutputTokens, "首帧未到达时不应凭空产出 token")
+	require.False(t, state.stream.sawEvent, "不完整帧不应算作完整事件")
+	require.Equal(t, 50, state.snapshotLocked().OutputTokens,
+		"完整事件到达前继续用 bytes/4（200/4=50）")
 
-	// 第二个写入到达真实帧：正常解析出真实 usage。
-	chunk := []byte(`data: {"type":"message_delta","delta":{},"usage":{"output_tokens":7}}` + "\n\n")
-	state.note(len(chunk), header, false, chunk)
-	snap = state.snapshotLocked()
-	require.Equal(t, 7, snap.OutputTokens)
+	// 补齐剩余字节，完整事件 + 空行形成后：解析值（400 字节文本 → 100 token）接管。
+	state.note(len(full)-len(prefix), header, false, full[len(prefix):])
+	snap := state.snapshotLocked()
+	require.Equal(t, 100, snap.OutputTokens, "完整事件到达后解析值接管")
+}
+
+// 任意切分一致：同一字节流按 1/7/64/4096/整块喂，estimate 必须相同。
+func TestUsageInflightStreamParserSplitInvariance(t *testing.T) {
+	stream := `event: message_start` + "\n" +
+		`data: {"type":"message_start","message":{"usage":{"input_tokens":10,"output_tokens":1}}}` + "\n\n" +
+		`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"hello world"}}` + "\n\n" +
+		`data: {"type":"content_block_delta","delta":{"type":"thinking_delta","thinking":"think"}}` + "\n\n" +
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":25}}` + "\n\n"
+
+	sizes := []int{1, 7, 64, 4096, len(stream)}
+	var want int
+	for i, size := range sizes {
+		state := feedSSE(t, size, stream)
+		got := state.snapshotLocked().OutputTokens
+		if i == 0 {
+			want = got
+			require.Equal(t, 25, want, "真实 usage 应精确覆盖")
+			continue
+		}
+		require.Equal(t, want, got, "chunkSize=%d 与 chunkSize=%d 估算必须一致", size, sizes[0])
+	}
+}
+
+// 本轮核心：单行 >16KB 分多次写入到达时，只丢该行，后续事件仍被解析。
+func TestUsageInflightStreamParserLongLineSplitAcrossWritesKeepsLaterEvents(t *testing.T) {
+	stream := `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"` +
+		strings.Repeat("a", 20<<10) + `"}}` + "\n\n" +
+		`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"abcd"}}` + "\n\n" +
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}` + "\n\n"
+
+	state := feedSSE(t, 1000, stream) // 超长行在拿到换行前就触顶 → 进入丢弃模式
+	require.False(t, state.stream.overflow, "超长行不应永久放弃整流")
+	require.False(t, state.stream.discarding, "换行到达后应退出丢弃模式")
+
+	snap := state.snapshotLocked()
+	require.Equal(t, 42, snap.OutputTokens,
+		"只丢超长行；若把 20KB 文本算进去会得到数千，若整流被放弃则回退 bytes/4")
+}
+
+// 单事件 data 累计超 64KB：只丢该事件，后续事件继续解析。
+func TestUsageInflightStreamParserEventOverflowDropsEventOnly(t *testing.T) {
+	var b strings.Builder
+	b.WriteString(`data: {"type":"content_block_delta"` + "\n")
+	for i := 0; i < 70; i++ {
+		b.WriteString("data: " + strings.Repeat("b", 1000) + "\n")
+	}
+	b.WriteString("\n")
+	b.WriteString(`data: {"type":"message_delta","delta":{},"usage":{"output_tokens":42}}` + "\n\n")
+
+	state := feedSSE(t, 512, b.String())
+	require.False(t, state.stream.overflow, "单事件超限不应放弃整流")
+	require.Equal(t, 42, state.snapshotLocked().OutputTokens, "后续事件仍应被解析")
+}
+
+// CRLF 行尾、": ping" 注释行、同一事件多 data 行拼接。
+func TestUsageInflightStreamParserCRLFCommentAndMultiDataLines(t *testing.T) {
+	stream := ": ping\r\n\r\n" +
+		"data: {\"type\":\"content_block_delta\",\r\n" +
+		"data: \"delta\":{\"type\":\"text_delta\",\"text\":\"abcdefgh\"}}\r\n\r\n"
+	state := feedSSE(t, 5, stream)
+	snap := state.snapshotLocked()
+	require.Equal(t, 2, snap.OutputTokens, "8 字节文本应折算 2 token（CRLF/注释/多 data 行）")
+}
+
+// Gemini 原生流式：文本在 candidates[].content.parts[].text，usage 在
+// usageMetadata.candidatesTokenCount（键名以 usage 开头，曾被 "usage" 引号
+// 提示挡死）。
+func TestUsageInflightStreamParserGeminiCandidates(t *testing.T) {
+	textOnly := `data: {"candidates":[{"content":{"parts":[{"text":"abcdefgh"}]}}]}` + "\n\n"
+	state := feedSSE(t, 64, textOnly)
+	require.Equal(t, 2, state.snapshotLocked().OutputTokens,
+		"Gemini 文本应计入兜底口径")
+
+	withUsage := textOnly +
+		`data: {"candidates":[],"usageMetadata":{"candidatesTokenCount":12}}` + "\n\n"
+	state = feedSSE(t, 64, withUsage)
+	require.Equal(t, 12, state.snapshotLocked().OutputTokens,
+		"Gemini usageMetadata.candidatesTokenCount 应精确覆盖")
+}
+
+// 首个完整事件不含任何输出信号（OpenAI chat 首块只有 role）：解析值为 0，
+// 但仍按解析值显示 0，不回退 bytes/4，避免外壳字节先虚高再随首个 delta 骤降。
+func TestUsageInflightStreamParserZeroEstimateAfterFirstEvent(t *testing.T) {
+	stream := `data: {"choices":[{"delta":{"role":"assistant"}}]}` + "\n\n"
+	state := feedSSE(t, 16, stream)
+	require.True(t, state.stream.sawEvent)
+	require.Equal(t, 0, state.snapshotLocked().OutputTokens,
+		"已见到完整事件后 estimate 为 0 也不应回退旧口径")
+}
+
+// 走真实写入入口（usageInflightWriter）的首写惰性检测：首块含 delta.text，
+// 必须挂上解析器且首块数据不丢（estimate 非 0）。
+func TestUsageInflightWriterLazyDetectKeepsFirstChunk(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions",
+		strings.NewReader(`{"model":"gpt-4o","stream":true}`))
+	c.Request.Header.Set("Accept", "application/json")
+
+	state := &usageInflightWriteState{
+		ginCtx: c,
+		snap: service.UsageInflightSnapshot{
+			RequestID: "req-writer-lazy",
+			StartedAt: time.Now(),
+		},
+	}
+	require.False(t, usageInflightStream(c), "请求侧判定不应命中该客户端")
+	require.Nil(t, state.stream)
+
+	writer := &usageInflightWriter{ResponseWriter: c.Writer, state: state}
+	first := `data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"abcdefgh"}}` + "\n\n"
+	n, err := writer.Write([]byte(first))
+	require.NoError(t, err)
+	require.Equal(t, len(first), n)
+
+	require.NotNil(t, state.stream, "首帧 data: 必须触发惰性挂载")
+	require.True(t, state.stream.sawEvent, "首块必须作为事件参与解析")
+	// 8 字节 → 2 token；首块若丢失，estimate 为 0 且已 sawEvent，会显示 0。
+	require.Equal(t, 2, state.snapshotLocked().OutputTokens, "首块数据不能被丢弃")
+}
+
+// usageInflightShortWriter 模拟下游短写：Write 只接受 limit 字节。
+type usageInflightShortWriter struct {
+	gin.ResponseWriter
+	limit int
+}
+
+func (w *usageInflightShortWriter) Write(p []byte) (int, error) {
+	if len(p) > w.limit {
+		return w.limit, nil
+	}
+	return len(p), nil
+}
+
+// 短写只统计真正写出去的字节：未写出的部分不能算进流式解析。
+func TestUsageInflightWriterCountsOnlyWrittenBytes(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	state := &usageInflightWriteState{
+		ginCtx: c,
+		snap:   service.UsageInflightSnapshot{StartedAt: time.Now()},
+	}
+	writer := &usageInflightWriter{
+		ResponseWriter: &usageInflightShortWriter{ResponseWriter: c.Writer, limit: 10},
+		state:          state,
+	}
+	n, err := writer.Write([]byte("0123456789abcdef"))
+	require.NoError(t, err)
+	require.Equal(t, 10, n)
+	require.Equal(t, 10, state.bytes, "只统计真正写出去的字节")
 }

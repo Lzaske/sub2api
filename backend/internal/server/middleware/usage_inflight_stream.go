@@ -29,29 +29,36 @@ import (
 //     delta.partial_json（工具调用参数）；
 //     - OpenAI chat choices[].delta.content / reasoning_content / reasoning /
 //     tool_calls[].function.arguments；
-//     - OpenAI Responses response.*.delta 事件的顶层 delta 字段。
+//     - OpenAI Responses response.*.delta 事件的顶层 delta 字段；
+//     - Gemini candidates[].content.parts[].text。
 //
 // 两组结果取较大者：message_start 先给出 1 token 左右的小值时不会把中段显示
 // 压低；文本口径略高于真实 usage（如代码输出 ~3 字节/token）时误差 < 2%。
 //
-// 异常输入一律静默放弃（overflow / 非 SSE / 格式不认识 / 畸形 JSON），
-// estimate() 返回 0 表示回退 bytes/4 旧口径，绝不抛错。所有解析只读字节，
-// gjson 对畸形 JSON 返回零值，行缓冲设上限防内存膨胀，因此无 panic 路径。
+// 异常输入一律静默降级：非 SSE / 格式不认识 / 畸形 JSON 都不会产生信号；
+// 单行超限只跳过该行，单事件 data 超限只丢该事件，均不中断整流；只有真正
+// 无法继续的异常才置 overflow 永久放弃。estimate() 返回 0 表示无可用信号，
+// 调用方按 sawEvent 决定是否回退 bytes/4 旧口径。所有解析只读字节，gjson 对
+// 畸形 JSON 返回零值，因此无 panic 路径。
 const (
 	// usageInflightStreamBytesPerToken 与旧口径 bytes/4 保持同一折算系数，
 	// 保证文本兜底口径与全字节口径可直接比较。
 	usageInflightStreamBytesPerToken = 4
-	// usageInflightStreamPendingLimit 行组帧缓冲上限：超出视为非 SSE 或
-	// 超长行，放弃解析回退旧口径，防止异常流撑爆内存。
+	// usageInflightStreamPendingLimit 单行组帧缓冲上限：超长行整行跳过
+	// （尾部未完成时进入丢弃模式直到换行），不放弃整流。Responses 的
+	// response.created / response.completed 事件可能远超该值，只有该行
+	// 不参与解析。
 	usageInflightStreamPendingLimit = 16 << 10
-	// usageInflightStreamEventLimit 单个 SSE 事件 payload 上限（data 行累计）。
+	// usageInflightStreamEventLimit 单个 SSE 事件 payload 上限（data 行累计）：
+	// 超限只丢当前事件，后续事件继续解析。
 	usageInflightStreamEventLimit = 64 << 10
 )
 
 var (
-	sseDoneMarker     = []byte("[DONE]")
-	sseUsageFieldHint = []byte(`"usage"`)
-	sseDeltaFieldHint = []byte(`"delta"`)
+	sseDoneMarker          = []byte("[DONE]")
+	sseUsageFieldHint      = []byte(`"usage`)
+	sseDeltaFieldHint      = []byte(`"delta"`)
+	sseCandidatesFieldHint = []byte(`"candidates"`)
 	// Anthropic content_block_delta 中承载输出文本的字段（text_delta /
 	// thinking_delta / input_json_delta 三种 delta.type 的文本载体）。
 	anthropicDeltaTextPaths = []string{"delta.text", "delta.thinking", "delta.partial_json"}
@@ -63,7 +70,13 @@ type usageInflightStreamParser struct {
 	pending     []byte // 未凑齐整行的写入分片
 	dataPayload []byte // 当前事件累计的 data 行内容
 	eventName   []byte // 当前事件的 event: 行内容（兜底，多数上游不带）
-	overflow    bool   // 超限放弃：之后所有 feed 静默丢弃
+	overflow    bool   // 永久放弃：仅用于真正的异常输入，之后所有 feed 静默丢弃
+	// discarding 丢弃模式：尾部未完成行超限后置真，丢弃后续字节直到下一个
+	// 换行再恢复正常解析（只丢这一行，不放弃整流）。
+	discarding bool
+	// sawEvent 是否已提交过至少一个完整非空 SSE 事件。未见到任何事件时
+	// 外壳字节极少，调用方继续用 bytes/4；见到后即使解析值为 0 也以解析值为准。
+	sawEvent bool
 	// usageOutputTokens 上游真实 usage（累计语义），0 表示尚未观测到。
 	usageOutputTokens int
 	// textBytes 模型输出文本累计字节（不含 SSE 外壳）。
@@ -134,6 +147,18 @@ func (p *usageInflightStreamParser) feedBytes(chunk []byte) {
 	if p == nil || p.overflow || len(chunk) == 0 {
 		return
 	}
+	if p.discarding {
+		idx := bytes.IndexByte(chunk, '\n')
+		if idx < 0 {
+			// 仍在超长行内：整块丢弃，不缓存、不解析。
+			return
+		}
+		p.discarding = false
+		chunk = chunk[idx+1:]
+		if len(chunk) == 0 {
+			return
+		}
+	}
 	p.pending = append(p.pending, chunk...)
 	p.drain()
 }
@@ -144,10 +169,22 @@ func (p *usageInflightStreamParser) noteStreamBytes(chunk []byte) {
 }
 
 // noteStreamString 是 noteString 的字符串入口，与 noteStreamBytes 等价，
-// 避免 WriteString 热路径上的 []byte 转换分配。
+// 避免 WriteString 热路径上的 []byte 转换分配。丢弃模式的语义与
+// feedBytes 完全一致，保证任意切分下估算结果相同。
 func (p *usageInflightStreamParser) noteStreamString(chunk string) {
 	if p == nil || p.overflow || len(chunk) == 0 {
 		return
+	}
+	if p.discarding {
+		idx := strings.IndexByte(chunk, '\n')
+		if idx < 0 {
+			return
+		}
+		p.discarding = false
+		chunk = chunk[idx+1:]
+		if len(chunk) == 0 {
+			return
+		}
 	}
 	// append([]byte, string...) 直接拷贝进 pending 底层数组，稳态零额外分配。
 	p.pending = append(p.pending, chunk...)
@@ -157,8 +194,9 @@ func (p *usageInflightStreamParser) noteStreamString(chunk string) {
 // drain 逐行消费 pending，直到行不完整为止。稳态下每 chunk 只做若干次
 // IndexByte 扫描；pending 尾部切片复用底层数组，零分配。
 //
-// 上限只约束「尾部未完成的行」，不约束单次写入大小：上游/代理一次吐 20KB
-// 合法多行 SSE 时必须逐行消费，不能因为写入大就整体放弃。
+// 超长处理只作用于「超长的那一行」：完整行超过单行上限时整行跳过，尾部
+// 未完成行超过上限时进入丢弃模式（见 feedBytes），绝不放弃整流。因此上游
+// 一次吐 20KB 多行合法 SSE、或单行 20KB 分多次写入，都不会让后续事件失效。
 func (p *usageInflightStreamParser) drain() {
 	for {
 		idx := bytes.IndexByte(p.pending, '\n')
@@ -167,14 +205,19 @@ func (p *usageInflightStreamParser) drain() {
 		}
 		line := p.pending[:idx]
 		p.pending = p.pending[idx+1:]
+		if len(line) > usageInflightStreamPendingLimit {
+			// 完整但超长的一行：整行跳过（不解析、不进入事件累计）。
+			continue
+		}
 		p.handleLine(line)
 		if p.overflow {
 			return
 		}
 	}
-	// 只剩尾部未完成的行：只有这一行自己超限才放弃（单行/单事件约束）。
+	// 只剩尾部未完成的行：只有这一行自己超限才丢弃，且只丢到本行结束。
 	if len(p.pending) > usageInflightStreamPendingLimit {
-		p.abandon()
+		p.pending = nil
+		p.discarding = true
 	}
 }
 
@@ -209,7 +252,10 @@ func (p *usageInflightStreamParser) handleLine(line []byte) {
 		p.eventName = append(p.eventName[:0], value...)
 	case "data":
 		if len(p.dataPayload)+len(value)+1 > usageInflightStreamEventLimit {
-			p.abandon()
+			// 单事件 data 累计超限：只丢当前事件（含已累计部分），
+			// 后续事件继续解析。
+			p.eventName = p.eventName[:0]
+			p.dataPayload = p.dataPayload[:0]
 			return
 		}
 		// 多条 data 行按规范以 \n 拼接；尾部 \n 对 gjson 无害。
@@ -228,18 +274,25 @@ func (p *usageInflightStreamParser) commitEvent() {
 		return
 	}
 	trimmed := bytes.TrimSpace(payload)
-	if len(trimmed) == 0 || bytes.Equal(trimmed, sseDoneMarker) {
+	if len(trimmed) == 0 {
+		return
+	}
+	// 见到首个完整非空事件后，调用方不再用 bytes/4 兜底（外壳字节已开始
+	// 累积，旧口径会先虚高再骤降）。
+	p.sawEvent = true
+	if bytes.Equal(trimmed, sseDoneMarker) {
 		return
 	}
 	typ := streamPayloadEventType(eventName, trimmed)
-	// 快速筛：绝大多数 delta chunk 不含 "usage"，含 usage 的终态事件不含
-	// "delta" 文本字段，两个 Contains（单遍字节扫描，零分配）先排除热路径。
+	// 快速筛：绝大多数 delta chunk 不含 usage；Gemini 的键是 usageMetadata，
+	// 提示只匹配到 `"usage` 前缀才能覆盖它。
 	if bytes.Contains(trimmed, sseUsageFieldHint) {
 		if v, ok := streamUsageOutputTokens(typ, trimmed); ok && v > p.usageOutputTokens {
 			p.usageOutputTokens = v
 		}
 	}
-	if bytes.Contains(trimmed, sseDeltaFieldHint) {
+	// 文本提示：OpenAI/Anthropic 走 "delta"，Gemini 走 "candidates"。
+	if bytes.Contains(trimmed, sseDeltaFieldHint) || bytes.Contains(trimmed, sseCandidatesFieldHint) {
 		p.textBytes += streamDeltaTextBytes(typ, trimmed)
 	}
 }
@@ -334,6 +387,18 @@ func streamDeltaTextBytes(typ string, payload []byte) int {
 		// 输出文本统一在顶层 delta 字段。
 		return len(gjson.GetBytes(payload, "delta").String())
 	default:
+		// Gemini 原生流式：candidates[].content.parts[].text。
+		if candidates := gjson.GetBytes(payload, "candidates"); candidates.IsArray() {
+			total := 0
+			candidates.ForEach(func(_, candidate gjson.Result) bool {
+				candidate.Get("content.parts").ForEach(func(_, part gjson.Result) bool {
+					total += len(part.Get("text").String())
+					return true
+				})
+				return true
+			})
+			return total
+		}
 		// OpenAI chat.completion.chunk 与兼容上游：遍历 choices[].delta。
 		choices := gjson.GetBytes(payload, "choices")
 		if !choices.IsArray() {
