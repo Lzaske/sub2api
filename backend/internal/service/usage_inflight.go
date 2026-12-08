@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"hash/fnv"
+	"math"
 	"sort"
 	"strconv"
 	"strings"
@@ -41,7 +42,17 @@ type UsageInflightSnapshot struct {
 	InputTokens      int       `json:"input_tokens"`
 	OutputTokens     int       `json:"output_tokens"`
 	ReservedAmount   float64   `json:"reserved_amount"`
-	ExpiresAtMs      int64     `json:"expires_at_ms"`
+	// RateMultiplier 是该请求的计费倍率（用户/分组倍率 + 高峰因子），与结算写入
+	// usage_logs.rate_multiplier 的倍率同源，只用于在途明细展示。0 表示未采集到。
+	RateMultiplier float64 `json:"rate_multiplier,omitempty"`
+	// InputPricePerToken / OutputPricePerToken 是在途展示用的 token 单价（未乘倍率），
+	// 由预约时与结算同口径的计费函数算出（含峰谷/区间/模型策略等调整）。
+	InputPricePerToken  float64 `json:"input_price_per_token,omitempty"`
+	OutputPricePerToken float64 `json:"output_price_per_token,omitempty"`
+	// TokenPriced 表示上面两个单价可用于按已观测 token 实时估算费用。
+	// 图片/视频/按次/语音等非 token 计价请求为 false，展示回落预留上限。
+	TokenPriced bool  `json:"token_priced,omitempty"`
+	ExpiresAtMs int64 `json:"expires_at_ms"`
 }
 
 // UsageInflightKey 标识一条在途请求记录的唯一键。
@@ -367,4 +378,28 @@ func InflightUsageRowID(requestID string) int64 {
 		id = 1
 	}
 	return -id
+}
+
+// EstimateInflightDisplayCost 按快照里的计价基准与已观测 token 估算在途费用。
+//
+// totalCost 是标准价（未乘倍率），actualCost = 标准价 × 真实倍率，与落库行的
+// total_cost / actual_cost 语义一致。计算直接复用结算内核 computeTokenBreakdown：
+// 这里传 applyLongCtx=false，该内核为纯函数，不读取 receiver 状态，因此与结算同口径。
+// ok=false 表示没有可用的 token 计价基准（图片/视频/按次/语音等），调用方应回落展示预留上限。
+func EstimateInflightDisplayCost(snap UsageInflightSnapshot) (totalCost, actualCost float64, ok bool) {
+	if !snap.TokenPriced || snap.RateMultiplier <= 0 {
+		return 0, 0, false
+	}
+	pricing := &ModelPricing{
+		InputPricePerToken:  snap.InputPricePerToken,
+		OutputPricePerToken: snap.OutputPricePerToken,
+	}
+	tokens := UsageTokens{InputTokens: snap.InputTokens, OutputTokens: snap.OutputTokens}
+	breakdown := new(BillingService).computeTokenBreakdown(pricing, tokens, snap.RateMultiplier, "", false)
+	if breakdown == nil || breakdown.TotalCost < 0 ||
+		math.IsNaN(breakdown.TotalCost) || math.IsInf(breakdown.TotalCost, 0) ||
+		math.IsNaN(breakdown.ActualCost) || math.IsInf(breakdown.ActualCost, 0) {
+		return 0, 0, false
+	}
+	return breakdown.TotalCost, breakdown.ActualCost, true
 }

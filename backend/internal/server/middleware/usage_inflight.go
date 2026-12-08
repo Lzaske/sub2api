@@ -74,7 +74,7 @@ func trackUsageInflight(c *gin.Context) func() {
 	if accountID, ok := reqCtx.Value(ctxkey.AccountID).(int64); ok {
 		snap.AccountID = accountID
 	}
-	snap.ReservedAmount = service.InflightReservationFromContext(reqCtx).Amount()
+	applyUsageInflightReservation(&snap, service.InflightReservationFromContext(reqCtx))
 	fillUsageInflightDisplay(c, &snap)
 
 	state := &usageInflightWriteState{
@@ -280,14 +280,32 @@ func (s *usageInflightWriteState) snapshotLocked() service.UsageInflightSnapshot
 		if accountID, ok := ctx.Value(ctxkey.AccountID).(int64); ok && accountID > 0 {
 			snap.AccountID = accountID
 		}
-		if amount := service.InflightReservationFromContext(ctx).Amount(); amount > 0 {
-			snap.ReservedAmount = amount
-		}
+		applyUsageInflightReservation(&snap, service.InflightReservationFromContext(ctx))
 	}
 	refreshUsageInflightDisplay(s.ginCtx, &snap, ctx)
 	snap.UpdatedAt = time.Now()
 	s.snap = snap
 	return snap
+}
+
+// applyUsageInflightReservation 把预留金额与展示用计价基准写进快照。
+// 展示基准只影响费用列的实时估算，预留金额仍由预约金额决定（余额保护口径不变）。
+func applyUsageInflightReservation(snap *service.UsageInflightSnapshot, res *service.InflightReservation) {
+	if snap == nil || res == nil {
+		return
+	}
+	if amount := res.Amount(); amount > 0 {
+		snap.ReservedAmount = amount
+	}
+	basis := res.DisplayCostBasis()
+	if basis.RateMultiplier > 0 {
+		snap.RateMultiplier = basis.RateMultiplier
+	}
+	if basis.TokenPriced {
+		snap.InputPricePerToken = basis.InputPricePerToken
+		snap.OutputPricePerToken = basis.OutputPricePerToken
+		snap.TokenPriced = true
+	}
 }
 
 type usageInflightFlushItem struct {

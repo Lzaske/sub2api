@@ -1903,8 +1903,13 @@ export interface UsageLog {
   // 计费模式
   billing_mode?: string | null
 
-  // 在途请求：true 表示这一行还没结束，actual_cost 是预留金额而非最终价格
+  // 在途请求：true 表示这一行还没结束。
+  // aggregate/cost 字段按已观测 token 实时估算（cost_is_estimate=true），最终以落库结算为准。
   inflight?: boolean
+  // 在途请求的余额预留上限（保守估算）；无 token 计价基准时前端展示为「≤ reserved_amount」。
+  reserved_amount?: number
+  // 在途费用是否为实时估算（false 表示该行没有 token 计价基准，费用列回落到预留上限）。
+  cost_is_estimate?: boolean
 
   created_at: string
 

@@ -71,6 +71,9 @@ type InflightReservation struct {
 	requestID string
 	amount    float64
 	ttl       time.Duration
+	// displayBasis 是展示用计价基准（真实倍率 + 未乘倍率的 token 单价），
+	// 只用于在途明细展示，不参与预留金额计算。
+	displayBasis InflightDisplayCostBasis
 	// scopes 是同一金额在订阅 / API Key 维度登记的预留（与余额维度共用 requestID），不续期。
 	scopeCache InflightScopeReservationCache
 	scopes     []string
@@ -89,6 +92,14 @@ func (r *InflightReservation) Amount() float64 {
 		return 0
 	}
 	return r.amount
+}
+
+// DisplayCostBasis 返回展示用计价基准（未采集到时为零值）。
+func (r *InflightReservation) DisplayCostBasis() InflightDisplayCostBasis {
+	if r == nil {
+		return InflightDisplayCostBasis{}
+	}
+	return r.displayBasis
 }
 
 // Acquire 为一个异步计费任务增加引用；返回的 done 幂等，必须在任务结束（或被丢弃）时调用。
@@ -235,7 +246,7 @@ func (s *BillingCacheService) InflightReservationFailClosedOnUnpriced() bool {
 
 // ReserveInflightBalance 简化封装：返回释放函数，不续期、不做计费交接（预留最长存活 TTL）。
 func (s *BillingCacheService) ReserveInflightBalance(ctx context.Context, user *User, group *Group, subscription *UserSubscription, estimate float64) (func(), error) {
-	r, err := s.reserveInflight(ctx, user, group, subscription, estimate, false, true)
+	r, err := s.reserveInflight(ctx, user, group, subscription, InflightReservationEstimate{Amount: estimate}, false, true)
 	if err != nil {
 		return noopRelease, err
 	}
@@ -254,6 +265,12 @@ func (s *BillingCacheService) ReserveInflightBalance(ctx context.Context, user *
 // 开关关闭 / 简易模式 / 订阅模式 / estimate <= 0 / 缓存不支持 / 余额读取失败 / Redis 执行失败。
 // 仅当 Redis 明确判定 缓存余额 - 在途合计 < estimate（且已有在途请求）时返回 ErrInsufficientBalance。
 func (s *BillingCacheService) ReserveInflight(ctx context.Context, user *User, group *Group, subscription *UserSubscription, estimate float64) (*InflightReservation, error) {
+	return s.reserveInflight(ctx, user, group, subscription, InflightReservationEstimate{Amount: estimate}, true, true)
+}
+
+// ReserveInflightWithEstimate 同 ReserveInflight，但把展示用计价基准一并挂到预留句柄上，
+// 供在途明细按已观测 token 实时估算费用。金额仍只用 Amount（预留上限）。
+func (s *BillingCacheService) ReserveInflightWithEstimate(ctx context.Context, user *User, group *Group, subscription *UserSubscription, estimate InflightReservationEstimate) (*InflightReservation, error) {
 	return s.reserveInflight(ctx, user, group, subscription, estimate, true, true)
 }
 
@@ -297,7 +314,7 @@ func (s *BillingCacheService) reserveInflightScope(ctx context.Context, res *Inf
 	return res, pending
 }
 
-func (s *BillingCacheService) reserveInflight(ctx context.Context, user *User, group *Group, subscription *UserSubscription, estimate float64, renew, capped bool) (*InflightReservation, error) {
+func (s *BillingCacheService) reserveInflight(ctx context.Context, user *User, group *Group, subscription *UserSubscription, est InflightReservationEstimate, renew, capped bool) (*InflightReservation, error) {
 	cfg, ok := s.inflightReservationConfig()
 	if !ok || user == nil {
 		return nil, nil
@@ -305,6 +322,7 @@ func (s *BillingCacheService) reserveInflight(ctx context.Context, user *User, g
 	if group != nil && group.IsSubscriptionType() && subscription != nil {
 		return nil, nil
 	}
+	estimate := est.Amount
 	if capped && cfg.MaxReservationUSD > 0 && estimate > cfg.MaxReservationUSD {
 		estimate = cfg.MaxReservationUSD
 	}
@@ -339,7 +357,7 @@ func (s *BillingCacheService) reserveInflight(ctx context.Context, user *User, g
 		return nil, ErrInsufficientBalance
 	}
 
-	r := &InflightReservation{cache: rc, userID: user.ID, requestID: requestID, amount: estimate, ttl: ttl}
+	r := &InflightReservation{cache: rc, userID: user.ID, requestID: requestID, amount: estimate, ttl: ttl, displayBasis: est.Display}
 	r.refs.Store(1)
 	if renewer, ok := s.cache.(InflightBalanceReservationRenewer); renew && ok && renewer != nil {
 		r.startRenewal(renewer)
@@ -350,6 +368,27 @@ func (s *BillingCacheService) reserveInflight(ctx context.Context, user *User, g
 // ============================================
 // 费用估算
 // ============================================
+
+// InflightDisplayCostBasis 是在途明细的展示用计价基准：真实倍率 + token 单价（未乘倍率）。
+//
+// 只用于「按已观测 token 实时估算费用」的展示，不参与预留金额计算。
+// TokenPriced=false 表示该请求不适用 token 计价（图片/视频/按次/语音等），
+// 展示应回落到预留上限。
+type InflightDisplayCostBasis struct {
+	RateMultiplier      float64
+	InputPricePerToken  float64
+	OutputPricePerToken float64
+	TokenPriced         bool
+}
+
+// InflightReservationEstimate 预留估算结果。
+//
+// Amount 是余额保护用的预留上限（仍按 max_tokens 估算，刻意保守），
+// Display 仅供在途明细展示，二者口径不同、互不影响。
+type InflightReservationEstimate struct {
+	Amount  float64
+	Display InflightDisplayCostBasis
+}
 
 // InflightEstimateKind 估算口径。
 type InflightEstimateKind int
@@ -636,49 +675,69 @@ func (d inflightEstimateDeps) estimateOne(ctx context.Context, apiKey *APIKey, m
 
 // estimate 返回保守的单请求费用（USD，已乘倍率）；无法定价返回 (0,false)。
 func (d inflightEstimateDeps) estimate(ctx context.Context, apiKey *APIKey, req InflightEstimateRequest) (float64, bool) {
+	est, priced := d.estimateDetail(ctx, apiKey, req)
+	return est.Amount, priced
+}
+
+// estimateDetail 同 estimate，并额外返回在途明细展示用的计价基准。
+// 预留金额（Amount）仍按上限估算，不因展示口径变化；Display 只影响列表显示。
+func (d inflightEstimateDeps) estimateDetail(ctx context.Context, apiKey *APIKey, req InflightEstimateRequest) (InflightReservationEstimate, bool) {
+	est := InflightReservationEstimate{}
 	if apiKey == nil || apiKey.User == nil {
-		return 0, false
+		return est, false
 	}
 	if req.Model == "" || (req.Kind == InflightEstimateAudio && req.AudioUnits <= 0) {
 		// 非计量请求（媒体状态查询、custom-voices 等）：无需预留，也不算「无法定价」。
-		return 0, true
+		return est, true
 	}
 	textRate, imageRate := d.rates(ctx, apiKey)
 	if textRate <= 0 && imageRate <= 0 {
 		// 免费分组：不计费，也无需预留。
-		return 0, true
+		return est, true
 	}
+	est.Display.RateMultiplier = textRate
 	composite := apiKey.Group != nil && apiKey.Group.Platform == PlatformComposite
 	if composite {
 		if _, resolved := ResolvedTargetPlatformFromContext(ctx); !resolved {
 			if candidates := CompositeCandidatePlatformsFromContext(ctx); len(candidates) > 0 {
 				best := 0.0
+				var bestBasis InflightDisplayCostBasis
+				bestBasisOK := false
 				for _, candPlatform := range candidates {
 					if compositePoolPlatformDenied(ctx, candPlatform) {
 						continue
 					}
 					candCtx := WithResolvedTargetPlatform(ctx, candPlatform)
-					if c := d.estimateForContext(candCtx, apiKey, req, textRate, imageRate, true); c > best {
-						best = c
+					c, basis, basisOK := d.estimateForContext(candCtx, apiKey, req, textRate, imageRate, true)
+					if c > best {
+						best, bestBasis, bestBasisOK = c, basis, basisOK
 					}
 				}
 				if best <= 0 {
 					logInflightUnpriced(req.Model, apiKey.GroupID)
-					return 0, false
+					return est, false
 				}
-				return best, true
+				est.Amount = best
+				if bestBasisOK {
+					est.Display = bestBasis
+				}
+				return est, true
 			}
 		}
 	}
-	best := d.estimateForContext(ctx, apiKey, req, textRate, imageRate, composite)
+	best, basis, basisOK := d.estimateForContext(ctx, apiKey, req, textRate, imageRate, composite)
 	if best <= 0 {
 		logInflightUnpriced(req.Model, apiKey.GroupID)
-		return 0, false
+		return est, false
 	}
-	return best, true
+	est.Amount = best
+	if basisOK {
+		est.Display = basis
+	}
+	return est, true
 }
 
-func (d inflightEstimateDeps) estimateForContext(ctx context.Context, apiKey *APIKey, req InflightEstimateRequest, textRate, imageRate float64, composite bool) float64 {
+func (d inflightEstimateDeps) estimateForContext(ctx context.Context, apiKey *APIKey, req InflightEstimateRequest, textRate, imageRate float64, composite bool) (float64, InflightDisplayCostBasis, bool) {
 	primary, fallbacks, upstreamInput := inflightBillingModelCandidates(ctx, d, apiKey, req.Model)
 	bestOf := func(models []string) float64 {
 		best := 0.0
@@ -690,6 +749,22 @@ func (d inflightEstimateDeps) estimateForContext(ctx context.Context, apiKey *AP
 		return best
 	}
 	best := bestOf(primary)
+	// 展示计价基准与计费侧模型回退顺序一致：首选模型 → 渠道映射 → 账号映射。
+	basis, basisOK := d.displayTokenBasis(ctx, apiKey, primary, req, textRate)
+	if !basisOK {
+		basis, basisOK = d.displayTokenBasis(ctx, apiKey, fallbacks, req, textRate)
+	}
+	// 账号映射候选（读调度器快照）只在计费侧仍需回退、或 token 请求缺少展示基准时才查，
+	// 避免已定价的普通请求在热路径上多读一次调度器快照。
+	var mapped []string
+	needMapped := d.accountMappedModels != nil &&
+		(best <= 0 || composite || (req.Kind == InflightEstimateToken && !basisOK))
+	if needMapped {
+		mapped = d.accountMappedModels(ctx, apiKey, upstreamInput)
+	}
+	if !basisOK && len(mapped) > 0 {
+		basis, basisOK = d.displayTokenBasis(ctx, apiKey, mapped, req, textRate)
+	}
 	// composite 分组：计费侧除非别名有显式渠道价，否则按实际转发的具体模型计费；
 	// 别名本身可能命中家族模糊价（低估），因此与候选具体模型一起取最高。
 	if best <= 0 || composite {
@@ -698,13 +773,83 @@ func (d inflightEstimateDeps) estimateForContext(ctx context.Context, apiKey *AP
 			best = c
 		}
 		// 账号级映射候选（读调度器快照）仅在仍无法定价或 composite 时才查，已定价模型不触发。
-		if (best <= 0 || composite) && d.accountMappedModels != nil {
-			if c := bestOf(d.accountMappedModels(ctx, apiKey, upstreamInput)); c > best {
+		if (best <= 0 || composite) && len(mapped) > 0 {
+			if c := bestOf(mapped); c > best {
 				best = c
 			}
 		}
 	}
-	return best
+	return best, basis, basisOK
+}
+
+// displayTokenBasis 计算在途明细展示用的 token 单价基准（未乘倍率）。
+//
+// 先把定价交给与结算相同的 CalculateCostUnified（Resolver / 渠道映射 / 分组价 /
+// 峰谷与模型策略全部生效），再用「输入 N token」与「输入 N + 输出 1 token」两次
+// 标准价差分得到输入/输出单价。这样展示金额由结算函数自身产生，而不是自己拼乘法。
+// 按次/图片/视频等非 token 计价请求返回 false，展示回落预留上限。
+func (d inflightEstimateDeps) displayTokenBasis(ctx context.Context, apiKey *APIKey, models []string, req InflightEstimateRequest, textRate float64) (InflightDisplayCostBasis, bool) {
+	if d.billing == nil || d.resolver == nil || textRate <= 0 {
+		return InflightDisplayCostBasis{}, false
+	}
+	if req.Kind != InflightEstimateToken {
+		// 图片/视频/按次/语音没有可用的 token 观测，展示回落预留上限。
+		return InflightDisplayCostBasis{}, false
+	}
+	// 用 1 个输入 token 取基础单价：避免 body/4 的大额探针把长上下文/区间阶梯
+	// 提前打满，从而在展示层把倍率重复计入。实际金额仍由 computeTokenBreakdown
+	// 按快照里的已观测 token 计算，与结算共用同一内核。
+	const probe = 1
+	for _, model := range models {
+		model = strings.TrimSpace(model)
+		if model == "" {
+			continue
+		}
+		input := PricingInput{Model: model}
+		if apiKey != nil {
+			input.GroupID = apiKey.GroupID
+			input.Group = apiKey.Group
+		}
+		resolved := d.resolver.Resolve(ctx, input)
+		if resolved == nil || (resolved.Mode != BillingModeToken && resolved.Mode != "") {
+			continue
+		}
+		base := CostInput{
+			Ctx:            ctx,
+			Model:          model,
+			RateMultiplier: 1,
+			Resolver:       d.resolver,
+			Resolved:       resolved,
+		}
+		if apiKey != nil {
+			base.GroupID = apiKey.GroupID
+			base.Group = apiKey.Group
+		}
+		inInput := base
+		inInput.Tokens = UsageTokens{InputTokens: probe}
+		inCost, err := d.billing.CalculateCostUnified(inInput)
+		if err != nil || inCost == nil {
+			continue
+		}
+		outInput := base
+		outInput.Tokens = UsageTokens{InputTokens: probe, OutputTokens: 1}
+		outCost, err := d.billing.CalculateCostUnified(outInput)
+		if err != nil || outCost == nil {
+			continue
+		}
+		inputPrice := inCost.TotalCost / float64(probe)
+		outputPrice := outCost.TotalCost - inCost.TotalCost
+		if inputPrice < 0 || outputPrice < 0 || (inputPrice <= 0 && outputPrice <= 0) {
+			continue
+		}
+		return InflightDisplayCostBasis{
+			RateMultiplier:      textRate,
+			InputPricePerToken:  inputPrice,
+			OutputPricePerToken: outputPrice,
+			TokenPriced:         true,
+		}, true
+	}
+	return InflightDisplayCostBasis{}, false
 }
 
 // EstimateInflightReservationCost 仅用基础定价的简化估算（保留给无 resolver 的调用方/测试）。
@@ -774,6 +919,14 @@ func (s *GatewayService) EstimateInflightReservation(ctx context.Context, apiKey
 	return s.inflightEstimateDeps().estimate(ctx, apiKey, req)
 }
 
+// EstimateInflightReservationDetail 同 EstimateInflightReservation，并返回在途明细展示用的计价基准。
+func (s *GatewayService) EstimateInflightReservationDetail(ctx context.Context, apiKey *APIKey, req InflightEstimateRequest) (InflightReservationEstimate, bool) {
+	if s == nil {
+		return InflightReservationEstimate{}, false
+	}
+	return s.inflightEstimateDeps().estimateDetail(ctx, apiKey, req)
+}
+
 func (s *OpenAIGatewayService) inflightEstimateDeps() inflightEstimateDeps {
 	d := inflightEstimateDeps{cfg: s.cfg, billing: s.billingService, resolver: s.resolver}
 	if s.channelService != nil {
@@ -814,4 +967,12 @@ func (s *OpenAIGatewayService) EstimateInflightReservation(ctx context.Context, 
 		return 0, false
 	}
 	return s.inflightEstimateDeps().estimate(ctx, apiKey, req)
+}
+
+// EstimateInflightReservationDetail 同 GatewayService.EstimateInflightReservationDetail（OpenAI 网关倍率口径）。
+func (s *OpenAIGatewayService) EstimateInflightReservationDetail(ctx context.Context, apiKey *APIKey, req InflightEstimateRequest) (InflightReservationEstimate, bool) {
+	if s == nil {
+		return InflightReservationEstimate{}, false
+	}
+	return s.inflightEstimateDeps().estimateDetail(ctx, apiKey, req)
 }
