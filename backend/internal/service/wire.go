@@ -999,6 +999,7 @@ var ProviderSet = wire.NewSet(
 	ProvideUserPlatformQuotaUsageFlusher,
 	NewUsageBillingLaneCombiner,
 	ProvideUsageBillingRepository,
+	ProvideUpstreamMonitorService,
 )
 
 // ProvideUsageBillingRepository 以按用户合并结算的通道作为各服务使用的计费仓储。
@@ -1103,4 +1104,15 @@ func ProvideClaudeResetCreditService(accounts AccountRepository, tokens *ClaudeT
 	s := NewClaudeResetCreditService(accounts, tokens, proxies, settings)
 	s.ConfigureRedemption(idem, locks)
 	return s
+}
+
+// ProvideUpstreamMonitorService builds the read-only upstream monitor service and
+// injects the Redis leader lock so the sampler runs on one instance per cycle.
+// The sampler itself is started from cmd/server (see Application.UpstreamMonitor)
+// rather than here, so tests and tools can construct the service without a
+// background goroutine.
+func ProvideUpstreamMonitorService(repo UpstreamMonitorRepository, lockCache LeaderLockCache, db *sql.DB) *UpstreamMonitorService {
+	svc := NewUpstreamMonitorService(repo)
+	svc.SetLeaderLock(lockCache, db)
+	return svc
 }

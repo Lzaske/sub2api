@@ -514,6 +514,18 @@ const routes: RouteRecordRaw[] = [
     }
   },
   {
+    path: '/admin/upstream-monitor',
+    name: 'AdminUpstreamMonitor',
+    component: () => import('@/views/admin/UpstreamMonitorView.vue'),
+    meta: {
+      requiresAuth: true,
+      requiresAdmin: true,
+      title: 'Upstream Monitor',
+      titleKey: 'admin.upstreamMonitor.title',
+      descriptionKey: 'admin.upstreamMonitor.description'
+    }
+  },
+  {
     path: '/monitor',
     name: 'ChannelStatus',
     component: () => import('@/views/user/ChannelStatusView.vue'),

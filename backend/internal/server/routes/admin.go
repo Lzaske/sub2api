@@ -120,6 +120,7 @@ func RegisterAdminRoutes(
 		// 渠道监控
 		registerChannelMonitorRoutes(admin, h, settingService)
 		registerChannelMonitorV2Routes(admin, h, settingService)
+		registerUpstreamMonitorRoutes(admin, h)
 
 		// 风控中心
 		registerContentModerationRoutes(admin, h)
@@ -907,5 +908,27 @@ func channelMonitorModeV2Guard(settingService *service.SettingService) gin.Handl
 			return
 		}
 		c.Next()
+	}
+}
+
+// registerUpstreamMonitorRoutes registers the read-only operations-center view
+// over the existing upstream billing probe snapshots. Handlers are nil-safe
+// (the handler answers 503 when the service is absent), so no extra guard is
+// needed here; the group sits under the admin middleware chain like its peers.
+func registerUpstreamMonitorRoutes(admin *gin.RouterGroup, h *handler.Handlers) {
+	monitor := admin.Group("/upstream-monitor")
+	{
+		monitor.GET("/overview", h.Admin.UpstreamMonitor.Overview)
+		monitor.GET("/accounts", h.Admin.UpstreamMonitor.Accounts)
+		monitor.GET("/accounts/:id/history", h.Admin.UpstreamMonitor.AccountHistory)
+		monitor.GET("/rate-changes", h.Admin.UpstreamMonitor.RateChanges)
+		monitor.GET("/trend", h.Admin.UpstreamMonitor.Trend)
+		monitor.GET("/alerts", h.Admin.UpstreamMonitor.Alerts)
+		monitor.POST("/alerts/:id/ack", h.Admin.UpstreamMonitor.AckAlert)
+		monitor.GET("/alert-rules", h.Admin.UpstreamMonitor.ListAlertRules)
+		monitor.PUT("/alert-rules", h.Admin.UpstreamMonitor.SaveAlertRule)
+		monitor.DELETE("/alert-rules/:id", h.Admin.UpstreamMonitor.DeleteAlertRule)
+		monitor.GET("/export", h.Admin.UpstreamMonitor.Export)
+		monitor.POST("/sample", h.Admin.UpstreamMonitor.Sample)
 	}
 }

@@ -151,6 +151,9 @@ var ProviderSet = wire.NewSet(
 	NewPgDumper,
 	NewS3BackupStoreFactory,
 
+	// Upstream monitor read model (operations center overview)
+	NewUpstreamMonitorRepository,
+
 	// Image storage (async image task result offload)
 	ProvideImageStorageFactory,
 

@@ -167,6 +167,12 @@ func runMainServer() {
 			log.Printf("Prompt Audit started in degraded state: %v", err)
 		}
 	}
+	if app.UpstreamMonitor != nil {
+		// The sampler is a bounded background loop: it contests a Redis leader
+		// lock each cycle, never probes upstream itself, and exits on ctx cancel.
+		// Cleanup cancels it before the DB/Redis handles close.
+		app.UpstreamMonitor.Start(context.Background())
+	}
 
 	// 启动服务器
 	go func() {
