@@ -6,7 +6,11 @@ import (
 	"github.com/Wei-Shaw/sub2api/internal/service"
 )
 
-// UsageLogFromInflight 把还在跑的请求变成列表行。费用栏放预留金额。
+// UsageLogFromInflight 把还在跑的请求变成列表行。
+// 费用按已观测 token 与预约时采集的计价基准实时估算（与结算同一计费内核）：
+// ActualCost = 标准价 × 真实倍率，TotalCost = 标准价，CostIsEstimate=true。
+// 图片/视频/按次/语音等没有 token 基准时费用保持 0、CostIsEstimate=false，
+// 由前端回落展示 ReservedAmount（余额预留上限，非最终价格）。
 func UsageLogFromInflight(row service.UsageInflightSnapshot, now time.Time) UsageLog {
 	duration := int(now.Sub(row.StartedAt).Milliseconds())
 	if duration < 0 {
@@ -23,6 +27,11 @@ func UsageLogFromInflight(row service.UsageInflightSnapshot, now time.Time) Usag
 		id := row.GroupID
 		groupID = &id
 	}
+	rateMultiplier := row.RateMultiplier
+	if rateMultiplier <= 0 {
+		rateMultiplier = 1
+	}
+	totalCost, actualCost, costIsEstimate := service.EstimateInflightDisplayCost(row)
 	log := UsageLog{
 		ID:             service.InflightUsageRowID(row.RequestID),
 		UserID:         row.UserID,
@@ -33,9 +42,11 @@ func UsageLogFromInflight(row service.UsageInflightSnapshot, now time.Time) Usag
 		GroupID:        groupID,
 		InputTokens:    row.InputTokens,
 		OutputTokens:   row.OutputTokens,
-		ActualCost:     row.ReservedAmount,
-		TotalCost:      row.ReservedAmount,
-		RateMultiplier: 1,
+		ActualCost:     actualCost,
+		TotalCost:      totalCost,
+		RateMultiplier: rateMultiplier,
+		ReservedAmount: row.ReservedAmount,
+		CostIsEstimate: costIsEstimate,
 		Stream:         row.Stream,
 		OpenAIWSMode:   row.WebSocket,
 		RequestType:    requestType,

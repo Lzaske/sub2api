@@ -14,6 +14,12 @@ type inflightReservationEstimator interface {
 	EstimateInflightReservation(ctx context.Context, apiKey *service.APIKey, req service.InflightEstimateRequest) (float64, bool)
 }
 
+// inflightReservationDetailEstimator 是可选的增强接口：在预留金额之外返回展示用计价基准。
+// 未实现时回落到 inflightReservationEstimator（展示层按预留上限兜底）。
+type inflightReservationDetailEstimator interface {
+	EstimateInflightReservationDetail(ctx context.Context, apiKey *service.APIKey, req service.InflightEstimateRequest) (service.InflightReservationEstimate, bool)
+}
+
 // requestMaxOutputTokens 从请求体中提取输出 token 上限（兼容 Anthropic / OpenAI Chat / Responses / Gemini），
 // 单遍零拷贝遍历顶层键，保持 max_tokens → max_completion_tokens → max_output_tokens → generationConfig.maxOutputTokens → generation_config.max_output_tokens 优先级。
 func requestMaxOutputTokens(body []byte) int {
@@ -141,14 +147,19 @@ func reserveInflightBalanceCtx(
 	if apiKey.Group != nil && apiKey.Group.IsSubscriptionType() && subscription != nil {
 		return ctx, inflightNoop, nil
 	}
-	estimate, priced := estimator.EstimateInflightReservation(ctx, apiKey, req)
+	estimate, priced := service.InflightReservationEstimate{}, false
+	if detail, ok := estimator.(inflightReservationDetailEstimator); ok {
+		estimate, priced = detail.EstimateInflightReservationDetail(ctx, apiKey, req)
+	} else {
+		estimate.Amount, priced = estimator.EstimateInflightReservation(ctx, apiKey, req)
+	}
 	if !priced && billing.InflightReservationFailClosedOnUnpriced() {
 		return ctx, inflightNoop, service.ErrInsufficientBalance
 	}
-	if estimate <= 0 {
+	if estimate.Amount <= 0 {
 		return ctx, inflightNoop, nil
 	}
-	res, err := billing.ReserveInflight(ctx, apiKey.User, apiKey.Group, subscription, estimate)
+	res, err := billing.ReserveInflightWithEstimate(ctx, apiKey.User, apiKey.Group, subscription, estimate)
 	if err != nil {
 		return ctx, inflightNoop, err
 	}

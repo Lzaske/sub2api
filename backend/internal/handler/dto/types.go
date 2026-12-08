@@ -679,8 +679,14 @@ type UsageLog struct {
 	// BillingMode 计费模式：token/image
 	BillingMode *string `json:"billing_mode,omitempty"`
 
-	// Inflight 为 true 时这一行还没结束。ActualCost 是在途余额预留，不是最终价格。
+	// Inflight 为 true 时这一行还没结束：ActualCost / TotalCost 是按已观测 token 的
+	// 在途实时估算（CostIsEstimate=true），最终以请求结束后的落库结算为准。
 	Inflight bool `json:"inflight,omitempty"`
+	// ReservedAmount 是在途请求的余额预留上限（保守估算，含真实倍率），仅用于展示兜底：
+	// 图片/视频/按次/语音等无法按 token 实时估算时，前端展示为「≤ 预留上限」。
+	ReservedAmount float64 `json:"reserved_amount,omitempty"`
+	// CostIsEstimate 为 true 表示在途行的 ActualCost / TotalCost 是实时估算，不是最终费用。
+	CostIsEstimate bool `json:"cost_is_estimate,omitempty"`
 
 	CreatedAt time.Time `json:"created_at"`
 
