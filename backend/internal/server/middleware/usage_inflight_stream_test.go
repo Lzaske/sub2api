@@ -216,7 +216,6 @@ func TestUsageInflightStreamParserHugePendingLineDropped(t *testing.T) {
 	// 估算保持 bytes/4 旧口径，且应释放行缓冲、不膨胀内存。
 	state := feedSSE(t, 1024, strings.Repeat("a", 64<<10+4096)+"\n\n")
 	snap := state.snapshotLocked()
-	require.False(t, state.stream.overflow, "单行超限不应永久放弃整流")
 	require.Empty(t, state.stream.pending, "丢弃该行后应释放行缓冲")
 	require.Equal(t, state.bytes/4, snap.OutputTokens, "无非空事件时保持旧口径")
 }
@@ -235,13 +234,13 @@ func TestUsageInflightStreamParserCrossChunkFrame(t *testing.T) {
 func TestUsageInflightStreamParserLargeMultiLineWrite(t *testing.T) {
 	var b strings.Builder
 	const lineCount = 300
+	// strings.Builder.WriteString 永不返回非 nil error，显式丢弃以过 errcheck。
 	for i := 0; i < lineCount; i++ {
-		b.WriteString(`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"abcd"}}` + "\n\n")
+		_, _ = b.WriteString(`data: {"type":"content_block_delta","delta":{"type":"text_delta","text":"abcd"}}` + "\n\n")
 	}
 	body := b.String()
 	require.Greater(t, len(body), 20<<10, "构造的单次写入应超过旧上限")
 	state := feedSSE(t, len(body), body) // 一次性写入 20KB+
-	require.False(t, state.stream.overflow, "多行大写不应触发 abandon")
 
 	snap := state.snapshotLocked()
 	require.Equal(t, lineCount*len("abcd")/4, snap.OutputTokens,
@@ -252,7 +251,6 @@ func TestUsageInflightStreamParserLargeMultiLineWrite(t *testing.T) {
 func TestUsageInflightStreamParserSingleHugeLineDropsOnly(t *testing.T) {
 	line := "data: " + strings.Repeat("a", 20<<10) + "\n\n"
 	state := feedSSE(t, len(line), line)
-	require.False(t, state.stream.overflow, "单行超限不应放弃整流")
 
 	snap := state.snapshotLocked()
 	require.Equal(t, state.bytes/4, snap.OutputTokens, "被跳过的行不产生信号，保持旧口径")
@@ -358,7 +356,6 @@ func TestUsageInflightStreamParserLongLineSplitAcrossWritesKeepsLaterEvents(t *t
 		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":42}}` + "\n\n"
 
 	state := feedSSE(t, 1000, stream) // 超长行在拿到换行前就触顶 → 进入丢弃模式
-	require.False(t, state.stream.overflow, "超长行不应永久放弃整流")
 	require.False(t, state.stream.discarding, "换行到达后应退出丢弃模式")
 
 	snap := state.snapshotLocked()
@@ -369,15 +366,15 @@ func TestUsageInflightStreamParserLongLineSplitAcrossWritesKeepsLaterEvents(t *t
 // 单事件 data 累计超 64KB：只丢该事件，后续事件继续解析。
 func TestUsageInflightStreamParserEventOverflowDropsEventOnly(t *testing.T) {
 	var b strings.Builder
-	b.WriteString(`data: {"type":"content_block_delta"` + "\n")
+	// strings.Builder.WriteString 永不返回非 nil error，显式丢弃以过 errcheck。
+	_, _ = b.WriteString(`data: {"type":"content_block_delta"` + "\n")
 	for i := 0; i < 70; i++ {
-		b.WriteString("data: " + strings.Repeat("b", 1000) + "\n")
+		_, _ = b.WriteString("data: " + strings.Repeat("b", 1000) + "\n")
 	}
-	b.WriteString("\n")
-	b.WriteString(`data: {"type":"message_delta","delta":{},"usage":{"output_tokens":42}}` + "\n\n")
+	_, _ = b.WriteString("\n")
+	_, _ = b.WriteString(`data: {"type":"message_delta","delta":{},"usage":{"output_tokens":42}}` + "\n\n")
 
 	state := feedSSE(t, 512, b.String())
-	require.False(t, state.stream.overflow, "单事件超限不应放弃整流")
 	require.Equal(t, 42, state.snapshotLocked().OutputTokens, "后续事件仍应被解析")
 }
 

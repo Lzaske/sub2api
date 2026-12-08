@@ -36,10 +36,10 @@ import (
 // 压低；文本口径略高于真实 usage（如代码输出 ~3 字节/token）时误差 < 2%。
 //
 // 异常输入一律静默降级：非 SSE / 格式不认识 / 畸形 JSON 都不会产生信号；
-// 单行超限只跳过该行，单事件 data 超限只丢该事件，均不中断整流；只有真正
-// 无法继续的异常才置 overflow 永久放弃。estimate() 返回 0 表示无可用信号，
-// 调用方按 sawEvent 决定是否回退 bytes/4 旧口径。所有解析只读字节，gjson 对
-// 畸形 JSON 返回零值，因此无 panic 路径。
+// 单行超限只跳过该行，单事件 data 超限只丢该事件，均不中断整流，也不存在
+// 永久放弃路径。estimate() 返回 0 表示无可用信号，调用方按 sawEvent 决定
+// 是否回退 bytes/4 旧口径。所有解析只读字节，gjson 对畸形 JSON 返回零值，
+// 因此无 panic 路径。
 const (
 	// usageInflightStreamBytesPerToken 与旧口径 bytes/4 保持同一折算系数，
 	// 保证文本兜底口径与全字节口径可直接比较。
@@ -70,7 +70,6 @@ type usageInflightStreamParser struct {
 	pending     []byte // 未凑齐整行的写入分片
 	dataPayload []byte // 当前事件累计的 data 行内容
 	eventName   []byte // 当前事件的 event: 行内容（兜底，多数上游不带）
-	overflow    bool   // 永久放弃：仅用于真正的异常输入，之后所有 feed 静默丢弃
 	// discarding 丢弃模式：尾部未完成行超限后置真，丢弃后续字节直到下一个
 	// 换行再恢复正常解析（只丢这一行，不放弃整流）。
 	discarding bool
@@ -144,7 +143,7 @@ func usageInflightHasBytePrefix[T ~string | ~[]byte](data T, prefix string) bool
 // feedBytes 处理一次响应写入分片（任意切分、任意大小）。
 // 分片可能跨越行边界，由 pending 缓冲组帧；事件以空行提交。
 func (p *usageInflightStreamParser) feedBytes(chunk []byte) {
-	if p == nil || p.overflow || len(chunk) == 0 {
+	if p == nil || len(chunk) == 0 {
 		return
 	}
 	if p.discarding {
@@ -172,7 +171,7 @@ func (p *usageInflightStreamParser) noteStreamBytes(chunk []byte) {
 // 避免 WriteString 热路径上的 []byte 转换分配。丢弃模式的语义与
 // feedBytes 完全一致，保证任意切分下估算结果相同。
 func (p *usageInflightStreamParser) noteStreamString(chunk string) {
-	if p == nil || p.overflow || len(chunk) == 0 {
+	if p == nil || len(chunk) == 0 {
 		return
 	}
 	if p.discarding {
@@ -210,9 +209,6 @@ func (p *usageInflightStreamParser) drain() {
 			continue
 		}
 		p.handleLine(line)
-		if p.overflow {
-			return
-		}
 	}
 	// 只剩尾部未完成的行：只有这一行自己超限才丢弃，且只丢到本行结束。
 	if len(p.pending) > usageInflightStreamPendingLimit {
@@ -297,19 +293,12 @@ func (p *usageInflightStreamParser) commitEvent() {
 	}
 }
 
-func (p *usageInflightStreamParser) abandon() {
-	p.overflow = true
-	p.pending = nil
-	p.dataPayload = nil
-	p.eventName = nil
-}
-
-// estimate 返回当前流式输出 token 估算值；0 表示无可用信号或解析已放弃，
-// 调用方（snapshotLocked）应回退 bytes/4 旧口径。
+// estimate 返回当前流式输出 token 估算值；0 表示尚无可用信号（调用方按
+// sawEvent 决定是否回退 bytes/4）。
 // 注意：解析器有信号时返回值直接替换 bytes/4（不是取 max）——bytes/4 含
 // SSE 外壳字节，流式下必然高于真实输出，取 max 会让虚高口径重新获胜。
 func (p *usageInflightStreamParser) estimate() int {
-	if p == nil || p.overflow {
+	if p == nil {
 		return 0
 	}
 	est := p.usageOutputTokens
@@ -331,21 +320,21 @@ func streamPayloadEventType(eventName string, payload []byte) string {
 // streamUsageOutputTokens 从事件 payload 提取上游真实输出 token 数。
 // 返回 false 表示该事件不携带可用 usage。
 func streamUsageOutputTokens(typ string, payload []byte) (int, bool) {
-	switch {
-	case typ == "message_start":
+	switch typ {
+	case "message_start":
 		// Anthropic 流首事件：output_tokens 通常只有 1，由后续 message_delta
 		// 的累计值覆盖（estimate 取 max）。
 		if v := gjson.GetBytes(payload, "message.usage.output_tokens").Int(); v > 0 {
 			return int(v), true
 		}
 		return 0, false
-	case typ == "message_delta":
+	case "message_delta":
 		// Anthropic 流末事件：usage.output_tokens 为本次响应累计输出。
 		if v := gjson.GetBytes(payload, "usage.output_tokens").Int(); v > 0 {
 			return int(v), true
 		}
 		return 0, false
-	case typ == "response.completed" || typ == "response.incomplete":
+	case "response.completed", "response.incomplete":
 		// OpenAI Responses API 终态：response.usage.output_tokens。
 		if v := gjson.GetBytes(payload, "response.usage.output_tokens").Int(); v > 0 {
 			return int(v), true
