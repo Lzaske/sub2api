@@ -122,6 +122,8 @@ func (h *OpenAIGatewayHandler) GrokRealtime(c *gin.Context) {
 			continue
 		}
 		selection, upstream = candidate, candidateUpstream
+		// 与其它网关 handler 一致：选号后立刻记录，供在途请求快照读取账号。
+		setOpsSelectedAccount(c, account.ID, account.Platform)
 		break
 	}
 	if selection == nil || selection.Account == nil || release == nil || upstream == nil {
@@ -297,6 +299,8 @@ func (h *OpenAIGatewayHandler) GrokVoice(c *gin.Context, endpoint string) {
 			failed[account.ID] = struct{}{}
 			continue
 		}
+		// 与其它网关 handler 一致：选号后立刻记录，供在途请求快照读取账号。
+		setOpsSelectedAccount(c, account.ID, account.Platform)
 		result, forwardErr := func() (*service.OpenAIForwardResult, error) {
 			defer release()
 			return h.gatewayService.ForwardGrokVoice(c.Request.Context(), c, account, endpoint, body, contentType)

@@ -191,6 +191,8 @@ func (h *GatewayHandler) WebSearch(c *gin.Context) {
 		}
 		account = selected.Account
 		accountReleaseFunc = release
+		// 与其它网关 handler 一致：选号后立刻记录，供在途请求快照读取账号。
+		setOpsSelectedAccount(c, account.ID, account.Platform)
 
 		if isXSearch {
 			nativeResp, providerName, err = h.doGrokNativeXSearch(c.Request.Context(), c, account, req, searchModel, maxResults)

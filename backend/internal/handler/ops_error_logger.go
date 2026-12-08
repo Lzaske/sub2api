@@ -483,6 +483,11 @@ func setOpsSelectedAccount(c *gin.Context, accountID int64, platform ...string) 
 			}
 		}
 		c.Request = c.Request.WithContext(ctx)
+		// 在途请求中间件在鉴权通过时就把当时的请求 context 抓进了后台快照状态，
+		// 选号发生在 handler 里且只替换 c.Request，后台 goroutine 不能直接读这个
+		// 会被替换的指针。把新 context 发布到 gin 的加锁 key 表，snapshotLocked
+		// 才能读到 AccountID；否则账号列永远显示「等待分配账户」。
+		c.Set(service.UsageInflightRequestContextKey, ctx)
 	}
 }
 
