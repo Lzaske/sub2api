@@ -16,15 +16,15 @@
             </h1>
           </div>
           <div class="flex flex-wrap items-center gap-2">
-            <button type="button" class="btn btn-secondary btn-sm" :disabled="exporting" @click="exportCsv">
+            <button type="button" class="btn btn-secondary" :disabled="exporting" @click="exportCsv">
               <Icon name="download" size="sm" />
               {{ t('admin.upstreamMonitor.actions.exportCsv') }}
             </button>
-            <button type="button" class="btn btn-secondary btn-sm" :disabled="busy" @click="refresh">
+            <button type="button" class="btn btn-secondary" :disabled="busy" @click="refresh">
               <Icon name="refresh" size="sm" :class="busy ? 'animate-spin' : ''" />
               {{ t('admin.upstreamMonitor.actions.refresh') }}
             </button>
-            <button type="button" class="btn btn-primary btn-sm" :disabled="sampling" @click="pullSamples">
+            <button type="button" class="btn btn-primary" :disabled="sampling" @click="pullSamples">
               <Icon name="check" size="sm" />
               {{ t('admin.upstreamMonitor.actions.recordSnapshot') }}
             </button>
@@ -395,27 +395,37 @@
                   <span
                     class="font-medium tabular-nums"
                     :class="row.balance_status === 'failed' || row.balance_status === 'stale' ? 'text-gray-500 dark:text-dark-400' : 'text-gray-900 dark:text-white'"
-                  >{{ row.unlimited ? t('admin.upstreamMonitor.wallet.unlimited') : '—' }}</span>
+                  >—</span>
                 </div>
+                <p v-if="row.unlimited" class="text-xs tabular-nums text-gray-500 dark:text-dark-400">
+                  {{ t('admin.upstreamMonitor.wallet.keyUnlimited') }}
+                </p>
                 <p v-if="row.wallet_status === 'forbidden'" class="text-xs text-amber-600 dark:text-amber-400">
                   {{ t('admin.upstreamMonitor.wallet.unauthorized') }}
                 </p>
               </div>
             </template>
             <template v-else>
-              <p
-                class="font-medium tabular-nums"
-                :class="row.balance_status === 'failed' || row.balance_status === 'stale' ? 'text-gray-500 dark:text-dark-400' : 'text-gray-900 dark:text-white'"
-              >
-                {{ row.unlimited ? t('admin.upstreamMonitor.wallet.unlimited') : row.balance === null ? '—' : formatMoney(row.balance, row.unit) }}
-              </p>
-              <p
-                v-if="row.wallet_balance != null && (row.balance === null || Math.abs(row.wallet_balance - row.balance) > 0.005)"
-                class="text-xs tabular-nums text-gray-500 dark:text-dark-400"
-              >
-                {{ t('admin.upstreamMonitor.wallet.accountWallet') }}
-                {{ formatMoney(row.wallet_balance, row.unit) }}
-              </p>
+              <div class="space-y-0.5">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <p
+                    class="font-medium tabular-nums"
+                    :class="row.balance_status === 'failed' || row.balance_status === 'stale' ? 'text-gray-500 dark:text-dark-400' : 'text-gray-900 dark:text-white'"
+                  >
+                    {{ row.balance === null ? '—' : formatMoney(row.balance, row.unit) }}
+                  </p>
+                </div>
+                <p v-if="row.unlimited" class="text-xs tabular-nums text-gray-500 dark:text-dark-400">
+                  {{ t('admin.upstreamMonitor.wallet.keyUnlimited') }}
+                </p>
+                <p
+                  v-if="row.wallet_balance != null && (row.balance === null || Math.abs(row.wallet_balance - row.balance) > 0.005)"
+                  class="text-xs tabular-nums text-gray-500 dark:text-dark-400"
+                >
+                  {{ t('admin.upstreamMonitor.wallet.accountWallet') }}
+                  {{ formatMoney(row.wallet_balance, row.unit) }}
+                </p>
+              </div>
             </template>
             <p class="text-xs tabular-nums text-gray-500 dark:text-dark-400">
               {{ row.balance_read_at ? new Date(row.balance_read_at).toLocaleString() : t('admin.upstreamMonitor.table.notSampled') }}
@@ -451,7 +461,14 @@
 
           <template #cell-rate="{ row }">
             <p class="tabular-nums">{{ row.rate === null ? '—' : `× ${row.rate.toFixed(4)}` }}</p>
-            <p class="text-xs tabular-nums text-gray-500 dark:text-dark-400">
+            <p
+              v-if="row.rate_status === 'failed'"
+              class="text-xs tabular-nums text-red-600 dark:text-red-400"
+            >
+              {{ t('admin.upstreamMonitor.status.failed') }}
+              <span v-if="row.rate_error"> · {{ row.rate_error }}</span>
+            </p>
+            <p v-else class="text-xs tabular-nums text-gray-500 dark:text-dark-400">
               {{ row.rate_sync_enabled ? t('admin.upstreamMonitor.table.syncOn') : t('admin.upstreamMonitor.table.observeOnly') }}
               <span v-if="row.rate_synced != null"> · {{ t('admin.upstreamMonitor.table.applied') }} × {{ row.rate_synced.toFixed(4) }}</span>
             </p>
@@ -616,8 +633,11 @@
                 {{ formatMoney(selected.wallet_balance, selected.unit) }}
               </template>
               <template v-else>
-                {{ selected.unlimited ? t('admin.upstreamMonitor.wallet.unlimited') : selected.balance === null ? '—' : formatMoney(selected.balance, selected.unit) }}
+                {{ selected.balance === null ? '—' : formatMoney(selected.balance, selected.unit) }}
               </template>
+            </p>
+            <p v-if="selected.unlimited" class="mt-1 text-xs tabular-nums text-gray-500 dark:text-dark-400">
+              {{ t('admin.upstreamMonitor.wallet.keyUnlimited') }}
             </p>
             <p v-if="selected.upstream_kind === 'newapi'" class="mt-1 text-xs tabular-nums text-gray-500 dark:text-dark-400">
               <template v-if="selected.balance !== null && selected.wallet_balance != null">
