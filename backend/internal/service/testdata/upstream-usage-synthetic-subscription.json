@@ -1,0 +1,16 @@
+{
+  "isValid": true,
+  "mode": "quota_limited",
+  "planName": "订阅方案",
+  "remaining": 5,
+  "unit": "USD",
+  "subscription": {
+    "daily_usage_usd": 1.5,
+    "daily_limit_usd": 10,
+    "weekly_usage_usd": 3,
+    "weekly_limit_usd": 0,
+    "monthly_usage_usd": 5,
+    "monthly_limit_usd": 40,
+    "expires_at": "2026-06-01T00:00:00Z"
+  }
+}

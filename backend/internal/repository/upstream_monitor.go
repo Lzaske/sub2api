@@ -429,7 +429,8 @@ SELECT a.id,
   END,
   COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'unit',''), NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_unit',''), ''),
   COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'data'->>'effective_rate_multiplier',''),''),
-  COALESCE((a.extra->'upstream_billing_probe'->'balance')::text,'')
+  COALESCE((a.extra->'upstream_billing_probe'->'balance')::text,''),
+  COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'unlimited','') = 'true', false)
 FROM accounts a
 WHERE a.deleted_at IS NULL AND a.extra ? 'upstream_billing_probe'`)
 	if err != nil {
@@ -439,7 +440,7 @@ WHERE a.deleted_at IS NULL AND a.extra ? 'upstream_billing_probe'`)
 	items := make([]service.UpstreamProbeSnapshot, 0, 256)
 	for rows.Next() {
 		var item service.UpstreamProbeSnapshot
-		if err := rows.Scan(&item.AccountID, &item.BalanceStatus, &item.BalanceText, &item.BalanceScope, &item.Unit, &item.RateText, &item.BalanceJSON); err != nil {
+		if err := rows.Scan(&item.AccountID, &item.BalanceStatus, &item.BalanceText, &item.BalanceScope, &item.Unit, &item.RateText, &item.BalanceJSON, &item.Unlimited); err != nil {
 			return nil, err
 		}
 		item.Usage = service.ParseUpstreamUsageSummary(item.BalanceJSON)

@@ -101,9 +101,14 @@ const (
 )
 
 // UpstreamBillingProbeSettings controls the periodic probe runner.
+//
+// BalanceIntervalMinutes 只控制 /v1/usage 余额读取，IntervalMinutes 仍是
+// /v1/sub2api/billing 倍率读取。旧库只存了 interval_minutes，读取时缺失的
+// balance_interval_minutes 会回落到 interval_minutes，因此升级后行为不变。
 type UpstreamBillingProbeSettings struct {
-	Enabled         bool `json:"enabled"`
-	IntervalMinutes int  `json:"interval_minutes"`
+	Enabled                bool `json:"enabled"`
+	IntervalMinutes        int  `json:"interval_minutes"`
+	BalanceIntervalMinutes int  `json:"balance_interval_minutes,omitempty"`
 }
 
 // UpstreamBillingProbeSnapshot is persisted in accounts.extra. Data is kept as
@@ -124,6 +129,15 @@ type UpstreamBillingProbeSnapshot struct {
 	// stored snapshot always answers "did this probe move the account rate, and
 	// to what" without a separate history table.
 	SyncedRateMultiplier *float64 `json:"synced_rate_multiplier,omitempty"`
+	// RateNextProbeAt is the rate probe's own deadline. NextProbeAt stays the
+	// earliest of the rate and balance deadlines so the scheduler wakes for
+	// whichever half is due; the rate half uses this field to skip itself when
+	// only the balance interval elapsed.
+	RateNextProbeAt *time.Time `json:"rate_next_probe_at,omitempty"`
+	// Balance is the /v1/usage result. It lives inside the same snapshot so any
+	// path that drops the probe snapshot (key, base URL or proxy change) drops
+	// the balance with it.
+	Balance *UpstreamBalanceSnapshot `json:"balance,omitempty"`
 }
 
 // UpstreamBillingProbeResult is returned by manual probe endpoints.
@@ -195,12 +209,16 @@ func (s *SettingService) GetUpstreamBillingProbeSettings(ctx context.Context) (*
 	if strings.TrimSpace(value) == "" {
 		return defaults, nil
 	}
-	settings := *defaults
+	settings := UpstreamBillingProbeSettings{Enabled: defaults.Enabled}
 	if err := json.Unmarshal([]byte(value), &settings); err != nil {
 		return nil, fmt.Errorf("parse upstream billing probe settings: %w", err)
 	}
 	if settings.IntervalMinutes == 0 {
 		settings.IntervalMinutes = defaults.IntervalMinutes
+	}
+	if settings.BalanceIntervalMinutes == 0 {
+		// 旧库只存了 interval_minutes：余额沿用同一个周期，升级后不多发请求。
+		settings.BalanceIntervalMinutes = settings.IntervalMinutes
 	}
 	normalizeUpstreamBillingProbeSettings(&settings)
 	return &settings, nil
@@ -220,6 +238,14 @@ func (s *SettingService) SetUpstreamBillingProbeSettings(ctx context.Context, se
 			fmt.Sprintf("interval_minutes must be between %d and %d", upstreamBillingProbeMinIntervalMinutes, upstreamBillingProbeMaxIntervalMinutes),
 		)
 	}
+	if settings.BalanceIntervalMinutes == 0 {
+		settings.BalanceIntervalMinutes = settings.IntervalMinutes
+	} else if settings.BalanceIntervalMinutes < upstreamBillingProbeMinIntervalMinutes || settings.BalanceIntervalMinutes > upstreamBillingProbeMaxIntervalMinutes {
+		return infraerrors.BadRequest(
+			"INVALID_UPSTREAM_BILLING_PROBE_BALANCE_INTERVAL",
+			fmt.Sprintf("balance_interval_minutes must be between %d and %d", upstreamBillingProbeMinIntervalMinutes, upstreamBillingProbeMaxIntervalMinutes),
+		)
+	}
 	normalizeUpstreamBillingProbeSettings(settings)
 	data, err := json.Marshal(settings)
 	if err != nil {
@@ -229,7 +255,11 @@ func (s *SettingService) SetUpstreamBillingProbeSettings(ctx context.Context, se
 }
 
 func defaultUpstreamBillingProbeSettings() *UpstreamBillingProbeSettings {
-	return &UpstreamBillingProbeSettings{Enabled: true, IntervalMinutes: upstreamBillingProbeDefaultIntervalMinutes}
+	return &UpstreamBillingProbeSettings{
+		Enabled:                true,
+		IntervalMinutes:        upstreamBillingProbeDefaultIntervalMinutes,
+		BalanceIntervalMinutes: upstreamBillingProbeDefaultIntervalMinutes,
+	}
 }
 
 func normalizeUpstreamBillingProbeSettings(settings *UpstreamBillingProbeSettings) {
@@ -239,6 +269,29 @@ func normalizeUpstreamBillingProbeSettings(settings *UpstreamBillingProbeSetting
 	if settings.IntervalMinutes > upstreamBillingProbeMaxIntervalMinutes {
 		settings.IntervalMinutes = upstreamBillingProbeMaxIntervalMinutes
 	}
+	if settings.BalanceIntervalMinutes == 0 {
+		settings.BalanceIntervalMinutes = settings.IntervalMinutes
+	}
+	if settings.BalanceIntervalMinutes < upstreamBillingProbeMinIntervalMinutes {
+		settings.BalanceIntervalMinutes = upstreamBillingProbeMinIntervalMinutes
+	}
+	if settings.BalanceIntervalMinutes > upstreamBillingProbeMaxIntervalMinutes {
+		settings.BalanceIntervalMinutes = upstreamBillingProbeMaxIntervalMinutes
+	}
+}
+
+// probeIntervalsFromSettings 返回倍率与余额两个探测周期。settings 缺失时
+// 都用默认周期，balance_interval_minutes 缺失时回落到 interval_minutes。
+func probeIntervalsFromSettings(settings *UpstreamBillingProbeSettings) (rateMinutes, balanceMinutes int) {
+	if settings == nil {
+		return upstreamBillingProbeDefaultIntervalMinutes, upstreamBillingProbeDefaultIntervalMinutes
+	}
+	copied := *settings
+	if copied.IntervalMinutes == 0 {
+		copied.IntervalMinutes = upstreamBillingProbeDefaultIntervalMinutes
+	}
+	normalizeUpstreamBillingProbeSettings(&copied)
+	return copied.IntervalMinutes, copied.BalanceIntervalMinutes
 }
 
 // UpstreamBillingProbeService discovers a remote Sub2API billing snapshot.
@@ -429,10 +482,11 @@ func (s *UpstreamBillingProbeService) RunDue(ctx context.Context) error {
 	}
 
 	var group errgroup.Group
+	rateIntervalMinutes, balanceIntervalMinutes := probeIntervalsFromSettings(settings)
 	for i := range due {
 		accountID := due[i].ID
 		group.Go(func() error {
-			if _, probeErr := s.probeScheduledAccount(ctx, accountID, settings.IntervalMinutes); probeErr != nil {
+			if _, probeErr := s.probeScheduledAccountWithIntervals(ctx, accountID, rateIntervalMinutes, balanceIntervalMinutes); probeErr != nil {
 				logger.LegacyPrintf("service.upstream_billing_probe", "probe_due_failed: account_id=%d err=%v", accountID, probeErr)
 			}
 			return nil
@@ -477,18 +531,23 @@ func (s *UpstreamBillingProbeService) ProbeAccount(ctx context.Context, accountI
 	if err != nil {
 		return nil, err
 	}
-	return s.probeAccount(ctx, accountID, settings.IntervalMinutes)
+	rateIntervalMinutes, balanceIntervalMinutes := probeIntervalsFromSettings(settings)
+	return s.probeAccountWithIntervals(ctx, accountID, rateIntervalMinutes, balanceIntervalMinutes)
 }
 
-func (s *UpstreamBillingProbeService) probeAccount(ctx context.Context, accountID int64, intervalMinutes int) (*UpstreamBillingProbeSnapshot, error) {
-	return s.probeAccountWithMode(ctx, accountID, intervalMinutes, false)
+func (s *UpstreamBillingProbeService) probeAccountWithIntervals(ctx context.Context, accountID int64, rateIntervalMinutes, balanceIntervalMinutes int) (*UpstreamBillingProbeSnapshot, error) {
+	return s.probeAccountWithModeAndIntervals(ctx, accountID, rateIntervalMinutes, balanceIntervalMinutes, false)
 }
 
 func (s *UpstreamBillingProbeService) probeScheduledAccount(ctx context.Context, accountID int64, intervalMinutes int) (*UpstreamBillingProbeSnapshot, error) {
-	return s.probeAccountWithMode(ctx, accountID, intervalMinutes, true)
+	return s.probeScheduledAccountWithIntervals(ctx, accountID, intervalMinutes, intervalMinutes)
 }
 
-func (s *UpstreamBillingProbeService) probeAccountWithMode(ctx context.Context, accountID int64, intervalMinutes int, requireEnabled bool) (*UpstreamBillingProbeSnapshot, error) {
+func (s *UpstreamBillingProbeService) probeScheduledAccountWithIntervals(ctx context.Context, accountID int64, rateIntervalMinutes, balanceIntervalMinutes int) (*UpstreamBillingProbeSnapshot, error) {
+	return s.probeAccountWithModeAndIntervals(ctx, accountID, rateIntervalMinutes, balanceIntervalMinutes, true)
+}
+
+func (s *UpstreamBillingProbeService) probeAccountWithModeAndIntervals(ctx context.Context, accountID int64, rateIntervalMinutes, balanceIntervalMinutes int, requireEnabled bool) (*UpstreamBillingProbeSnapshot, error) {
 	key := strconv.FormatInt(accountID, 10)
 	value, err, _ := s.probeGroup.Do(key, func() (any, error) {
 		select {
@@ -513,7 +572,7 @@ func (s *UpstreamBillingProbeService) probeAccountWithMode(ctx context.Context, 
 				return nil, nil
 			}
 		}
-		return s.probeLoadedAccount(ctx, account, intervalMinutes)
+		return s.probeLoadedAccountWithIntervals(ctx, account, rateIntervalMinutes, balanceIntervalMinutes, requireEnabled)
 	})
 	if err != nil {
 		return nil, err
@@ -547,12 +606,13 @@ func (s *UpstreamBillingProbeService) ProbeAccounts(ctx context.Context, account
 		}
 		return results
 	}
+	rateIntervalMinutes, balanceIntervalMinutes := probeIntervalsFromSettings(settings)
 	var group errgroup.Group
 	for i, accountID := range accountIDs {
 		i, accountID := i, accountID
 		results[i].AccountID = accountID
 		group.Go(func() error {
-			snapshot, err := s.probeAccount(ctx, accountID, settings.IntervalMinutes)
+			snapshot, err := s.probeAccountWithIntervals(ctx, accountID, rateIntervalMinutes, balanceIntervalMinutes)
 			if err != nil {
 				results[i].Error = safeProbeError(err)
 				return nil
@@ -782,54 +842,141 @@ func upstreamBillingGroupInfo(body []byte) BillingGroupInfo {
 	return BillingGroupInfo{Name: name, Description: text("group_description", true)}
 }
 
-func (s *UpstreamBillingProbeService) probeLoadedAccount(ctx context.Context, account *Account, intervalMinutes int) (*UpstreamBillingProbeSnapshot, error) {
+// probeLoadedAccountWithIntervals 执行一轮探测：倍率段与余额段各自判断是否
+// 到期、各自记录状态。automated 为 true 时按两个周期分别跳过未到期的段；
+// 手工探测（false）总是两段都跑。任何一段失败都不会清掉另一段的结果。
+func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(
+	ctx context.Context,
+	account *Account,
+	rateIntervalMinutes int,
+	balanceIntervalMinutes int,
+	automated bool,
+) (*UpstreamBillingProbeSnapshot, error) {
 	now := s.currentTime().UTC()
-	groupSync, _ := account.Extra[UpstreamBillingGroupSyncEnabledExtraKey].(bool)
-	includeGroup := groupSync && upstreamBillingProbeEnabled(account)
-	reply, err := s.fetchBilling(ctx, account, includeGroup, now)
-	if errors.Is(err, ErrUpstreamBillingProbeIdentityChanged) {
-		return nil, err
-	}
-	if err != nil {
-		return s.persistProbeFailure(ctx, account, intervalMinutes, now, reply.status, err.Error(), reply.retryAfter)
-	}
-	data, err := parseUpstreamBillingProbeResponse(reply.body)
-	if err != nil {
-		return s.persistProbeFailure(ctx, account, intervalMinutes, now, reply.status, "invalid_response", reply.retryAfter)
-	}
-	snapshot := &UpstreamBillingProbeSnapshot{
-		Status:        UpstreamBillingProbeStatusOK,
-		Data:          data,
-		ReceivedAt:    probeTimePtr(now),
-		FreshUntil:    probeTimePtr(now.Add(2 * time.Duration(intervalMinutes) * time.Minute)),
-		LastAttemptAt: now,
-		NextProbeAt:   now.Add(nextProbeDelay(intervalMinutes, 0)),
-		HTTPStatus:    reply.status,
-	}
-	// 账号级值域与精度只在真要写回时才有影响：只观察上游声明、未开启同步的
-	// 账号不因声明值不适配 accounts.rate_multiplier 而被记成探测失败并进入
-	// 指数退避——探测本身成功了，原始声明照常存进快照供展示。
-	var syncRate *float64
+	previous := decodeUpstreamBillingProbeSnapshot(account.Extra)
 	previousRate := account.BillingRateMultiplier()
-	if upstreamBillingRateSyncEnabled(account) {
-		if value, valid := upstreamBillingProbeSyncRate(data); valid {
-			syncRate = &value
-			snapshot.SyncedRateMultiplier = &value
+
+	// ---- 倍率段：/v1/sub2api/billing ----
+	rateDue := !automated || previous == nil || previous.RateNextProbeAt == nil || !now.Before(*previous.RateNextProbeAt)
+	var (
+		snapshot      *UpstreamBillingProbeSnapshot
+		syncRate      *float64
+		group         BillingGroupInfo
+		rateReply     upstreamBillingReply
+		rateNext      *time.Time
+		rateProbedOK  bool
+		rateAttempted bool
+	)
+	if !rateDue {
+		// 只有余额周期到期：原样保留上一份倍率结果与它的截止时间。
+		snapshot = reuseUpstreamBillingProbeSnapshot(previous)
+		rateNext = previous.RateNextProbeAt
+	} else {
+		rateAttempted = true
+		groupSync, _ := account.Extra[UpstreamBillingGroupSyncEnabledExtraKey].(bool)
+		includeGroup := groupSync && upstreamBillingProbeEnabled(account)
+		reply, err := s.fetchBilling(ctx, account, includeGroup, now)
+		if errors.Is(err, ErrUpstreamBillingProbeIdentityChanged) {
+			return nil, err
+		}
+		rateReply = reply
+		if err != nil {
+			snapshot = upstreamBillingProbeFailureSnapshot(previous, rateIntervalMinutes, now, reply.status, err.Error(), reply.retryAfter)
+		} else if data, parseErr := parseUpstreamBillingProbeResponse(reply.body); parseErr != nil {
+			snapshot = upstreamBillingProbeFailureSnapshot(previous, rateIntervalMinutes, now, reply.status, "invalid_response", reply.retryAfter)
 		} else {
-			declared, _ := resolveAccountExtraNumber(data, "resolved_rate_multiplier")
-			slog.Warn("upstream_billing_rate_sync_rejected",
-				"source", "upstream_billing_probe",
-				"account_id", account.ID,
-				"declared_resolved_rate_multiplier", declared,
-				"max_rate_multiplier", upstreamBillingRateSyncMaxMultiplier,
-				"current_rate_multiplier", previousRate,
-			)
+			snapshot = &UpstreamBillingProbeSnapshot{
+				Status:        UpstreamBillingProbeStatusOK,
+				Data:          data,
+				ReceivedAt:    probeTimePtr(now),
+				FreshUntil:    probeTimePtr(now.Add(2 * time.Duration(rateIntervalMinutes) * time.Minute)),
+				LastAttemptAt: now,
+				NextProbeAt:   now.Add(nextProbeDelay(rateIntervalMinutes, 0)),
+				HTTPStatus:    reply.status,
+			}
+			rateProbedOK = true
+			// 账号级值域与精度只在真要写回时才有影响：只观察上游声明、未开启
+			// 同步的账号不因声明值不适配 accounts.rate_multiplier 而被记成探测
+			// 失败并进入指数退避——探测本身成功了，原始声明照常存进快照供展示。
+			if upstreamBillingRateSyncEnabled(account) {
+				if value, valid := upstreamBillingProbeSyncRate(data); valid {
+					syncRate = &value
+					snapshot.SyncedRateMultiplier = &value
+				} else {
+					declared, _ := resolveAccountExtraNumber(data, "resolved_rate_multiplier")
+					slog.Warn("upstream_billing_rate_sync_rejected",
+						"source", "upstream_billing_probe",
+						"account_id", account.ID,
+						"declared_resolved_rate_multiplier", declared,
+						"max_rate_multiplier", upstreamBillingRateSyncMaxMultiplier,
+						"current_rate_multiplier", previousRate,
+					)
+				}
+			}
+			if includeGroup {
+				group = upstreamBillingGroupInfo(reply.body)
+			}
+		}
+		rateNext = probeTimePtr(snapshot.NextProbeAt)
+	}
+
+	// ---- 余额段：/v1/usage ----
+	balanceDue := !automated || previous == nil || previous.Balance == nil || !upstreamBalanceSnapshotNotDueYet(previous.Balance, now)
+	if previous == nil {
+		// 从未探测过的账号（含升级后第一次）先只读倍率：倍率端点确认能响应后，
+		// 下一个周期再补余额。这样升级瞬间不会把存量账号的上游请求数翻倍，
+		// 也不会在没有历史结果时同时打两个端点。调度周期是分钟级，余额最多
+		// 晚一轮到位。手动探测同样遵循这个顺序：第一次只出倍率，第二次才出
+		// 余额，避免既有手动探测路径一次多发一个上游请求。
+		balanceDue = false
+	}
+	if rateAttempted && !upstreamBalanceProbeFollowRate(rateReply.status) {
+		// 倍率请求已因传输失败或 401/403/429 被拒；不再拿同一个 Key 打第二个端点。
+		balanceDue = false
+	}
+	var previousBalance *UpstreamBalanceSnapshot
+	if previous != nil {
+		previousBalance = previous.Balance
+	}
+	var (
+		balanceNext     *time.Time
+		balanceProbedOK bool
+	)
+	if balanceDue {
+		reply, err := s.fetchBalance(ctx, account, now)
+		if errors.Is(err, ErrUpstreamBillingProbeIdentityChanged) {
+			return nil, err
+		}
+		balance := upstreamBalanceSnapshotFromResult(reply, previousBalance, balanceIntervalMinutes, now)
+		switch balance.Status {
+		case UpstreamBillingProbeStatusOK:
+			balance.NextProbeAt = probeTimePtr(now.Add(nextProbeDelay(balanceIntervalMinutes, 0)))
+			balanceProbedOK = true
+		case UpstreamBillingProbeStatusUnsupported:
+			balance.NextProbeAt = probeTimePtr(now.Add(unsupportedProbeDelay(balanceIntervalMinutes, reply.retryAfter)))
+		default:
+			balance.NextProbeAt = probeTimePtr(now.Add(upstreamBalanceFailureDelay(balance.HTTPStatus, balanceIntervalMinutes, reply.retryAfter)))
+		}
+		snapshot.Balance = balance
+		balanceNext = balance.NextProbeAt
+	} else {
+		// 余额未到期或不应跟随倍率请求：保留上一次余额，不影响倍率结果。
+		snapshot.Balance = previousBalance
+		if previousBalance != nil {
+			balanceNext = previousBalance.NextProbeAt
 		}
 	}
-	var group BillingGroupInfo
-	if includeGroup {
-		group = upstreamBillingGroupInfo(reply.body)
-	}
+
+	reconcileUpstreamBillingProbeSchedule(
+		snapshot,
+		rateNext,
+		balanceNext,
+		rateIntervalMinutes,
+		balanceIntervalMinutes,
+		rateProbedOK,
+		balanceProbedOK,
+		rateReply.retryAfter,
+	)
 	if err := s.updateSnapshot(ctx, account, snapshot, syncRate, group); err != nil {
 		return nil, err
 	}
@@ -846,16 +993,88 @@ func (s *UpstreamBillingProbeService) probeLoadedAccount(ctx context.Context, ac
 	return snapshot, nil
 }
 
-func (s *UpstreamBillingProbeService) persistProbeFailure(
-	ctx context.Context,
-	account *Account,
+// reuseUpstreamBillingProbeSnapshot 复制上一份快照，用于本轮跳过倍率段时
+// 保留其状态与截止时间，同时允许余额段独立更新。
+func reuseUpstreamBillingProbeSnapshot(previous *UpstreamBillingProbeSnapshot) *UpstreamBillingProbeSnapshot {
+	if previous == nil {
+		return &UpstreamBillingProbeSnapshot{}
+	}
+	return &UpstreamBillingProbeSnapshot{
+		Status:               previous.Status,
+		Data:                 previous.Data,
+		ReceivedAt:           previous.ReceivedAt,
+		FreshUntil:           previous.FreshUntil,
+		LastAttemptAt:        previous.LastAttemptAt,
+		NextProbeAt:          previous.NextProbeAt,
+		FailureCount:         previous.FailureCount,
+		HTTPStatus:           previous.HTTPStatus,
+		LastError:            previous.LastError,
+		SyncedRateMultiplier: previous.SyncedRateMultiplier,
+		RateNextProbeAt:      previous.RateNextProbeAt,
+		Balance:              previous.Balance,
+	}
+}
+
+// reconcileUpstreamBillingProbeSchedule 让 snapshot.NextProbeAt 等于倍率与
+// 余额两个截止时间里更早的那个；两个周期相同且都成功时把两者对齐，避免
+// 每轮出现两次唤醒。
+func reconcileUpstreamBillingProbeSchedule(
+	snapshot *UpstreamBillingProbeSnapshot,
+	rateNext *time.Time,
+	balanceNext *time.Time,
+	rateIntervalMinutes int,
+	balanceIntervalMinutes int,
+	rateProbedOK bool,
+	balanceProbedOK bool,
+	rateRetryAfter time.Duration,
+) {
+	if snapshot == nil {
+		return
+	}
+	if rateNext != nil {
+		snapshot.RateNextProbeAt = rateNext
+	}
+	if snapshot.Balance != nil {
+		snapshot.Balance.NextProbeAt = balanceNext
+	}
+	if rateProbedOK && balanceProbedOK &&
+		rateIntervalMinutes == balanceIntervalMinutes &&
+		rateRetryAfter == 0 &&
+		rateNext != nil {
+		aligned := *rateNext
+		if balanceNext == nil || !balanceNext.Equal(aligned) {
+			snapshot.Balance.NextProbeAt = probeTimePtr(aligned)
+		}
+		snapshot.NextProbeAt = aligned
+		return
+	}
+	earliest := time.Time{}
+	consider := func(candidate *time.Time) {
+		if candidate == nil || candidate.IsZero() {
+			return
+		}
+		if earliest.IsZero() || candidate.Before(earliest) {
+			earliest = *candidate
+		}
+	}
+	consider(rateNext)
+	consider(balanceNext)
+	if !earliest.IsZero() {
+		snapshot.NextProbeAt = earliest
+	}
+}
+
+// upstreamBillingProbeFailureSnapshot 构造一次失败/不支持状态的倍率快照。
+// 它不落库，便于一轮探测里先完成余额段再整体写入；失败时保留上一次成功
+// 的数据和时间戳，读者仍能判断它何时过期。
+func upstreamBillingProbeFailureSnapshot(
+	previous *UpstreamBillingProbeSnapshot,
 	intervalMinutes int,
 	now time.Time,
 	statusCode int,
 	reason string,
 	retryAfterDuration time.Duration,
-) (*UpstreamBillingProbeSnapshot, error) {
-	previous := decodeUpstreamBillingProbeSnapshot(account.Extra)
+) *UpstreamBillingProbeSnapshot {
 	failureCount := 1
 	if previous != nil {
 		failureCount = previous.FailureCount + 1
@@ -866,13 +1085,17 @@ func (s *UpstreamBillingProbeService) persistProbeFailure(
 		status = UpstreamBillingProbeStatusUnsupported
 		delay = unsupportedProbeDelay(intervalMinutes, retryAfterDuration)
 	}
+	nextProbeAt := now.Add(delay)
 	snapshot := &UpstreamBillingProbeSnapshot{
 		Status:        status,
 		LastAttemptAt: now,
-		NextProbeAt:   now.Add(delay),
+		NextProbeAt:   nextProbeAt,
 		FailureCount:  failureCount,
 		HTTPStatus:    statusCode,
 		LastError:     reason,
+		// 失败也占用倍率段自己的截止时间，否则下一轮双间隔调度会认为倍率
+		// 段从未探测过而重复请求同一个失败端点。
+		RateNextProbeAt: probeTimePtr(nextProbeAt),
 	}
 	if previous != nil {
 		snapshot.Data = previous.Data
@@ -882,10 +1105,7 @@ func (s *UpstreamBillingProbeService) persistProbeFailure(
 			snapshot.FreshUntil = probeTimePtr(previous.ReceivedAt.Add(2 * time.Duration(intervalMinutes) * time.Minute))
 		}
 	}
-	if err := s.updateSnapshot(ctx, account, snapshot, nil, BillingGroupInfo{}); err != nil {
-		return nil, err
-	}
-	return snapshot, nil
+	return snapshot
 }
 
 func (s *UpstreamBillingProbeService) updateSnapshot(

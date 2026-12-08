@@ -285,7 +285,14 @@ type UpstreamProbeSnapshot struct {
 	// already parsed /v1/usage into it, so plan and quota state cost no extra
 	// request; ParseUpstreamUsageSummary only reshapes it for readers.
 	BalanceJSON string
-	Usage       *UpstreamUsageSummary
+	// Unlimited marks a balance the upstream declared without a finite quota
+	// (unlimited / unrestricted key). It does not by itself stop sampling:
+	// these keys often still carry a real wallet balance. It only tells the
+	// sampler which negative values are quota placeholders (upstream -1)
+	// instead of real overdrafts. |v| >= 1e11 is skipped for both, so the
+	// NUMERIC(20,8) columns cannot overflow.
+	Unlimited bool
+	Usage     *UpstreamUsageSummary
 }
 
 // UpstreamMonitorState is the last value observed by the sampler. It keeps
@@ -460,8 +467,13 @@ func (s *UpstreamMonitorService) History(ctx context.Context, accountID int64, f
 
 func (s *UpstreamMonitorService) RateChanges(ctx context.Context, filter UpstreamRateFilter) ([]UpstreamRateChange, int64, error) {
 	now := time.Now().UTC()
-	if filter.From.IsZero() || filter.From.Before(now.Add(-upstreamMonitorRateRetention)) {
-		filter.From = now.Add(-7 * 24 * time.Hour)
+	// handler 允许 days≤90，且 retention 就是 90 天。旧逻辑把「越界」回落到
+	// 7 天，会让 days=90 静默只剩 7 天；这里改成钳到 retention 上界，只在
+	// From 为空时才用 7 天默认。
+	if filter.From.IsZero() {
+		filter.From = now.Add(-upstreamMonitorDefaultHistory)
+	} else if window := now.Add(-upstreamMonitorRateRetention); filter.From.Before(window) {
+		filter.From = window
 	}
 	if filter.Page < 1 {
 		filter.Page = 1
@@ -798,6 +810,23 @@ func buildUpstreamSampleWrites(snapshots []UpstreamProbeSnapshot, states map[int
 	writes := make([]UpstreamSampleWrite, 0, len(snapshots))
 	for _, snapshot := range snapshots {
 		balance, balanceOK := ParseUpstreamMonitorNumber(snapshot.BalanceText)
+		// 不限额标记（unlimited / unrestricted）只说明上游没有有限配额，不代表
+		// 余额没有数值：这类 Key 往往仍有真实钱包余额，必须照常采样，否则趋势与
+		// balance_low / balance_depleted 告警永远为空。
+		//
+		// 只有两类数值不能写：绝对值达到 1e11 会撑爆 NUMERIC(20,8)；不限额 Key
+		// 用负值表达「无配额」（上游 remaining=-1），这类负数不是金额。0 一律
+		// 照常采样——buildUpstreamAlerts 以 balance <= 0 判 balance_depleted，
+		// 余额真的用尽必须能告警；非 unlimited 的负值也照常采样，真实透支同样
+		// 要告警（宁可误报 depleted，也不漏报）。
+		if balanceOK {
+			switch {
+			case math.Abs(balance) >= upstreamBalanceProbeMaxNumeric:
+				balanceOK = false
+			case balance < 0 && snapshot.Unlimited:
+				balanceOK = false
+			}
+		}
 		if snapshot.BalanceStatus == UpstreamBalanceStatusFailed ||
 			snapshot.BalanceStatus == UpstreamBalanceStatusUnsupported ||
 			snapshot.BalanceStatus == UpstreamBalanceStatusPending {
@@ -920,13 +949,18 @@ func normalizeUpstreamAlertFilter(filter UpstreamAlertFilter) UpstreamAlertFilte
 		filter.Acked = ""
 	}
 	switch strings.TrimSpace(filter.Kind) {
-	case "balance_low", "balance_depleted", "rate_jump":
+	case "balance_low", "balance_depleted", "rate_jump", "quota_low", "subscription_expiring":
 		filter.Kind = strings.TrimSpace(filter.Kind)
 	default:
 		filter.Kind = ""
 	}
-	if filter.From.IsZero() || filter.From.Before(time.Now().UTC().Add(-upstreamMonitorAlertRetention)) {
-		filter.From = time.Now().UTC().Add(-7 * 24 * time.Hour)
+	// handler 允许 days≤90。旧逻辑把越界请求回落到 7 天，days=90 会被静默
+	// 截断；这里钳到 retention 上界，只有 From 为空才用 7 天默认。
+	now := time.Now().UTC()
+	if filter.From.IsZero() {
+		filter.From = now.Add(-upstreamMonitorDefaultHistory)
+	} else if window := now.Add(-upstreamMonitorAlertRetention); filter.From.Before(window) {
+		filter.From = window
 	}
 	if filter.Page < 1 {
 		filter.Page = 1
@@ -1184,23 +1218,27 @@ func buildUpstreamUsageAlerts(snapshots []UpstreamProbeSnapshot, rules map[int64
 		if rule.UsageMinPct > 0 {
 			minPct = rule.UsageMinPct
 		}
-		if window := TightestUpstreamUsageWindow(usage); window != nil && window.RemainingPct < minPct {
-			level := "warning"
-			if window.RemainingPct <= 5 {
-				level = "critical"
+		// 不限额的 Key 没有可用配额，quota_low 只会是误报；到期告警与
+		// 是否限额无关，仍会继续判断。
+		if !usage.Unlimited {
+			if window := TightestUpstreamUsageWindow(usage); window != nil && window.RemainingPct < minPct {
+				level := "warning"
+				if window.RemainingPct <= 5 {
+					level = "critical"
+				}
+				alerts = append(alerts, UpstreamAlert{
+					AccountID: snapshot.AccountID,
+					Kind:      UpstreamAlertKindQuotaLow,
+					Level:     level,
+					Unit:      usage.Unit,
+					Message: fmt.Sprintf("%s剩余 %.1f%%（%s / %s）",
+						UpstreamUsageWindowLabel(window.Window),
+						window.RemainingPct,
+						formatUpstreamAlertMoney(window.Remaining, usage.Unit),
+						formatUpstreamAlertMoney(window.Limit, usage.Unit)),
+					CreatedAt: now,
+				})
 			}
-			alerts = append(alerts, UpstreamAlert{
-				AccountID: snapshot.AccountID,
-				Kind:      UpstreamAlertKindQuotaLow,
-				Level:     level,
-				Unit:      usage.Unit,
-				Message: fmt.Sprintf("%s剩余 %.1f%%（%s / %s）",
-					UpstreamUsageWindowLabel(window.Window),
-					window.RemainingPct,
-					formatUpstreamAlertMoney(window.Remaining, usage.Unit),
-					formatUpstreamAlertMoney(window.Limit, usage.Unit)),
-				CreatedAt: now,
-			})
 		}
 		if usage.ExpiresAt == nil {
 			continue

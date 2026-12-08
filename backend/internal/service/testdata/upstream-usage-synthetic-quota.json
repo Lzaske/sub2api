@@ -1,0 +1,22 @@
+{
+  "isValid": true,
+  "mode": "quota_limited",
+  "status": "active",
+  "planName": "按量额度包",
+  "remaining": 3.25,
+  "unit": "USD",
+  "quota": {
+    "limit": 10,
+    "used": 6.75,
+    "remaining": 3.25
+  },
+  "expires_at": "2026-12-31T00:00:00Z",
+  "rate_limits": [
+    {
+      "window": "5h",
+      "limit": 2,
+      "used": 0.5,
+      "reset_at": "2026-12-09T06:00:00Z"
+    }
+  ]
+}
