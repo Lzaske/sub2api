@@ -119,6 +119,37 @@ type UpstreamMonitorAccount struct {
 	// Usage is the plan, quota windows and expiry already present in the
 	// stored balance snapshot; it is nil for upstreams that report none.
 	Usage *UpstreamUsageSummary `json:"usage,omitempty"`
+	// Channels 是合并行展开后逐条渠道的明细。只在 SiteChannels > 1 时填充
+	// （单渠道行不带这个键），让页面的下拉箭头能列出每个渠道自己的余额与
+	// 上游倍率。它与 SiteChannels 同源同筛选，因此 len(Channels) == SiteChannels。
+	Channels []UpstreamMonitorChannel `json:"channels,omitempty"`
+}
+
+// UpstreamMonitorChannel 是合并行里的一条渠道明细：它自己的余额、自己的上游
+// 倍率、自己的最近采样时间。顶层合并行只显示代表渠道的快照（不取平均、不相加），
+// 逐渠道差异要看这里。
+//
+// 刻意不带 unit_assumed（逐渠道展示没有意义）与 rate_synced（那是「本行同步
+// 口径」用的，放进明细会让人误以为是另一个倍率）。
+type UpstreamMonitorChannel struct {
+	AccountID     int64      `json:"account_id"`
+	Name          string     `json:"name"`
+	Platform      string     `json:"platform"`
+	Type          string     `json:"type"`
+	Status        string     `json:"status"`
+	UpstreamKind  string     `json:"upstream_kind,omitempty"`
+	Balance       *float64   `json:"balance"`
+	Unlimited     bool       `json:"unlimited"`
+	Unit          string     `json:"unit"`
+	BalanceStatus string     `json:"balance_status"`
+	BalanceReadAt *time.Time `json:"balance_read_at"`
+	BalanceError  string     `json:"balance_error,omitempty"`
+	Rate          *float64   `json:"rate"`
+	RateStatus    string     `json:"rate_status,omitempty"`
+	RateReadAt    *time.Time `json:"rate_read_at"`
+	RateError     string     `json:"rate_error,omitempty"`
+	LastSampledAt *time.Time `json:"last_sampled_at,omitempty"`
+	AlertEnabled  bool       `json:"alert_enabled"`
 }
 
 // UpstreamCurrencyTotal is the balance sum of one currency unit.

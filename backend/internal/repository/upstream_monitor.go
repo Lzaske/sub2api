@@ -196,15 +196,45 @@ func upstreamMonitorListQuery(orderClause string, searchID int64) string {
   SELECT group_key, array_agg(DISTINCT platform ORDER BY platform) AS platforms
   FROM counted
   GROUP BY group_key
+), detailed AS (
+  -- 逐渠道明细：与 counted 完全同源（同一个 valued + 同一个状态筛选），所以
+  -- len(channels) 恒等于 site_channels，页面箭头上的数字与展开条数永远一致。
+  -- 不带 searchID 优先级（那是给代表行用的），按 account_id 升序稳定排序。
+  SELECT c.group_key,
+    jsonb_agg(jsonb_build_object(
+      'account_id', c.id,
+      'name', c.name,
+      'platform', c.platform,
+      'type', c.type,
+      'status', c.status,
+      'upstream_kind', c.upstream_kind,
+      'balance_text', c.balance_text,
+      'unlimited_text', c.unlimited_text,
+      'unit', c.unit,
+      'balance_status', c.balance_status,
+      'balance_received_at', c.balance_received_at,
+      'balance_error', c.balance_error,
+      'rate_text', c.rate_text,
+      'rate_status', c.rate_status,
+      'rate_received_at', c.rate_received_at,
+      'rate_error', c.rate_error,
+      'last_sampled_at', st.last_sample_at,
+      'alert_enabled', COALESCE(ar.enabled, false)
+    ) ORDER BY c.id) AS channels
+  FROM counted c
+  LEFT JOIN upstream_monitor_state st ON st.account_id = c.id
+  LEFT JOIN upstream_monitor_alert_rules ar ON ar.account_id = c.id
+  GROUP BY c.group_key
 ), picked AS (
   SELECT DISTINCT ON (v.group_key) v.*
   FROM counted v
   ORDER BY v.group_key, ` + searchPriority + upstreamMonitorGroupPickOrder + `
 )
 SELECT` + upstreamMonitorSelectColumns + `,
-  v.site, v.site_channels, to_jsonb(g.platforms)::text
+  v.site, v.site_channels, to_jsonb(g.platforms)::text, to_jsonb(d.channels)::text
 FROM picked v
 LEFT JOIN grouped g ON g.group_key = v.group_key
+LEFT JOIN detailed d ON d.group_key = v.group_key
 LEFT JOIN upstream_monitor_state st ON st.account_id = v.id
 LEFT JOIN upstream_monitor_alert_rules ar ON ar.account_id = v.id
 ORDER BY ` + orderClause + `
@@ -275,12 +305,14 @@ func scanUpstreamMonitorAccount(row scannable) (service.UpstreamMonitorAccount, 
 
 // scanUpstreamMonitorAccountGrouped 读取列表查询在末尾多出的站点合并列：
 // site 是归组用的主机名，site_channels 是这一行代表了多少个渠道，
-// platforms 是组内出现过的平台（JSON 数组文本，去重升序）。
+// platforms 是组内出现过的平台（JSON 数组文本，去重升序），
+// channels 是逐渠道明细（JSON 数组文本，按 account_id 升序）。
 func scanUpstreamMonitorAccountGrouped(row scannable) (service.UpstreamMonitorAccount, error) {
 	var site sql.NullString
 	var siteChannels sql.NullInt64
 	var platformsJSON sql.NullString
-	item, err := scanUpstreamMonitorAccountRow(row, &site, &siteChannels, &platformsJSON)
+	var channelsJSON sql.NullString
+	item, err := scanUpstreamMonitorAccountRow(row, &site, &siteChannels, &platformsJSON, &channelsJSON)
 	if err != nil {
 		return item, err
 	}
@@ -294,7 +326,70 @@ func scanUpstreamMonitorAccountGrouped(row scannable) (service.UpstreamMonitorAc
 			item.Platforms = platforms
 		}
 	}
+	// 只在合并行下发明细；单渠道行不带 channels 键，省流量。
+	if item.SiteChannels > 1 && channelsJSON.Valid && channelsJSON.String != "" {
+		var raw []upstreamMonitorChannelRow
+		if err := json.Unmarshal([]byte(channelsJSON.String), &raw); err == nil {
+			channels := make([]service.UpstreamMonitorChannel, 0, len(raw))
+			for _, entry := range raw {
+				channels = append(channels, entry.toService())
+			}
+			item.Channels = channels
+		}
+	}
 	return item, nil
+}
+
+// upstreamMonitorChannelRow 是明细 CTE 输出的 JSON 形状：数字与时间都是文本，
+// 与列表主查询的 shaped CTE 保持同一套文本口径，再由 toService 用与代表行相同
+// 的解析函数还原成强类型，保证明细与顶部行读数一致。
+type upstreamMonitorChannelRow struct {
+	AccountID     int64  `json:"account_id"`
+	Name          string `json:"name"`
+	Platform      string `json:"platform"`
+	Type          string `json:"type"`
+	Status        string `json:"status"`
+	UpstreamKind  string `json:"upstream_kind"`
+	BalanceText   string `json:"balance_text"`
+	UnlimitedText string `json:"unlimited_text"`
+	Unit          string `json:"unit"`
+	BalanceStatus string `json:"balance_status"`
+	BalanceReadAt string `json:"balance_received_at"`
+	BalanceError  string `json:"balance_error"`
+	RateText      string `json:"rate_text"`
+	RateStatus    string `json:"rate_status"`
+	RateReadAt    string `json:"rate_received_at"`
+	RateError     string `json:"rate_error"`
+	LastSampledAt string `json:"last_sampled_at"`
+	AlertEnabled  bool   `json:"alert_enabled"`
+}
+
+func (r upstreamMonitorChannelRow) toService() service.UpstreamMonitorChannel {
+	channel := service.UpstreamMonitorChannel{
+		AccountID:     r.AccountID,
+		Name:          r.Name,
+		Platform:      r.Platform,
+		Type:          r.Type,
+		Status:        r.Status,
+		UpstreamKind:  r.UpstreamKind,
+		Unlimited:     r.UnlimitedText == "true",
+		Unit:          r.Unit,
+		BalanceStatus: r.BalanceStatus,
+		BalanceError:  r.BalanceError,
+		RateStatus:    r.RateStatus,
+		RateError:     r.RateError,
+		AlertEnabled:  r.AlertEnabled,
+	}
+	if value, ok := service.ParseUpstreamMonitorNumber(r.BalanceText); ok {
+		channel.Balance = &value
+	}
+	if value, ok := service.ParseUpstreamMonitorNumber(r.RateText); ok {
+		channel.Rate = &value
+	}
+	channel.BalanceReadAt = service.ParseUpstreamSnapshotTime(r.BalanceReadAt)
+	channel.RateReadAt = service.ParseUpstreamSnapshotTime(r.RateReadAt)
+	channel.LastSampledAt = service.ParseUpstreamSnapshotTime(r.LastSampledAt)
+	return channel
 }
 
 func scanUpstreamMonitorAccountRow(row scannable, extra ...any) (service.UpstreamMonitorAccount, error) {

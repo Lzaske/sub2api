@@ -80,6 +80,95 @@ func TestUpstreamMonitorListQueryReportsGroupPlatforms(t *testing.T) {
 	}
 }
 
+// TestUpstreamMonitorListQueryReportsGroupChannels 守住合并行的逐渠道明细列：
+// 明细必须与 counted 同源（同一个 valued + 同一个状态筛选），这样
+// len(channels) == site_channels 恒成立，箭头上的数字与展开条数永远一致；
+// 明细不带 searchID 优先级，按 account_id 升序稳定排序。
+func TestUpstreamMonitorListQueryReportsGroupChannels(t *testing.T) {
+	list := upstreamMonitorListQuery(upstreamMonitorOrder("name"), 0)
+	for _, want := range []string{
+		"FROM counted c",
+		"jsonb_agg(jsonb_build_object(",
+		"ORDER BY c.id) AS channels",
+		"to_jsonb(d.channels)::text",
+		"LEFT JOIN detailed d ON d.group_key = v.group_key",
+	} {
+		if !strings.Contains(list, want) {
+			t.Fatalf("list query missing %q", want)
+		}
+	}
+	// 回归哨兵：新列只能追加在 platforms 之后，绝不能进共用常量
+	// upstreamMonitorSelectColumns —— 那个常量被告警列表与导出查询共用，
+	// 加进去会打崩另外两个扫描。
+	if strings.Contains(upstreamMonitorSelectColumns, "channels") {
+		t.Fatal("channels must not be added to the shared select columns constant")
+	}
+	// 明细 CTE 不得带搜索优先级（那是给代表行用的）。
+	detailed := list[strings.Index(list, "), detailed AS ("):strings.Index(list, "), picked AS (")]
+	if strings.Contains(detailed, "$6") {
+		t.Fatal("the channel detail CTE must not carry the searchID priority")
+	}
+	// 明细必须走 counted（已应用状态筛选），不能直接读 valued。
+	if strings.Contains(detailed, "FROM valued") {
+		t.Fatal("the channel detail must be sourced from counted, not valued")
+	}
+}
+
+// TestUpstreamMonitorChannelRowToService 守住明细 JSON → 强类型的还原口径：
+// 数字与时间走与代表行相同的解析函数，缺值一律 nil / 零值，绝不写 0。
+func TestUpstreamMonitorChannelRowToService(t *testing.T) {
+	row := upstreamMonitorChannelRow{
+		AccountID:     103,
+		Name:          "zzone-GPTPRO",
+		Platform:      "openai",
+		Type:          "apikey",
+		Status:        "active",
+		UpstreamKind:  "newapi",
+		BalanceText:   "7.9514",
+		UnlimitedText: "false",
+		Unit:          "USD",
+		BalanceStatus: "ok",
+		BalanceReadAt: "2026-12-09T09:34:54Z",
+		RateText:      "0.11",
+		RateStatus:    "ok",
+		RateReadAt:    "2026-12-09T09:34:54Z",
+		LastSampledAt: "2026-12-09T09:34:54Z",
+		AlertEnabled:  true,
+	}
+	channel := row.toService()
+	if channel.AccountID != 103 || channel.Name != "zzone-GPTPRO" || channel.Platform != "openai" {
+		t.Fatalf("identity fields were not carried over: %+v", channel)
+	}
+	if channel.Balance == nil || *channel.Balance != 7.9514 {
+		t.Fatalf("balance was not parsed: %+v", channel.Balance)
+	}
+	if channel.Rate == nil || *channel.Rate != 0.11 {
+		t.Fatalf("rate was not parsed: %+v", channel.Rate)
+	}
+	if channel.BalanceReadAt == nil || channel.RateReadAt == nil || channel.LastSampledAt == nil {
+		t.Fatal("timestamps were not parsed")
+	}
+	if channel.Unlimited {
+		t.Fatal("unlimited must follow the stored text, not default to true")
+	}
+	if !channel.AlertEnabled {
+		t.Fatal("alert_enabled was not carried over")
+	}
+
+	// 读不到倍率：必须保持 nil（前端显示「—」），绝不写 0。
+	missing := upstreamMonitorChannelRow{AccountID: 75, Name: "no-rate"}
+	blank := missing.toService()
+	if blank.Rate != nil {
+		t.Fatalf("a missing ratio must stay nil, got %v", *blank.Rate)
+	}
+	if blank.Balance != nil {
+		t.Fatalf("a missing balance must stay nil, got %v", *blank.Balance)
+	}
+	if blank.BalanceReadAt != nil || blank.RateReadAt != nil || blank.LastSampledAt != nil {
+		t.Fatal("missing timestamps must stay nil")
+	}
+}
+
 // TestUpstreamMonitorListQuerySearchPriority 守住「按 #id 搜索时搜中的渠道优先当
 // 代表行」：只有 searchID > 0 才注入 $6 排序项，别的路径不能带上它。
 func TestUpstreamMonitorListQuerySearchPriority(t *testing.T) {
