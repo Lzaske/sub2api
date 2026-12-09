@@ -357,4 +357,61 @@ describe('UpstreamBillingRateCell', () => {
     )
     expect(wrapper.text()).not.toContain('-admin.accounts.upstreamBilling.unsupported')
   })
+
+  it('shows the raw probe error inside the tooltip so failures are locatable', () => {
+    const wrapper = mount(UpstreamBillingRateCell, {
+      attachTo: document.body,
+      props: {
+        account: makeAccount({
+          extra: {
+            upstream_billing_probe: {
+              status: 'unsupported',
+              last_attempt_at: '2026-07-13T00:00:00Z',
+              next_probe_at: '2026-07-13T00:30:00Z',
+              last_error: 'new-api groups "GPT Pro Max" are not listed or carry no usable ratio'
+            }
+          }
+        }),
+        now: Date.now()
+      }
+    })
+    try {
+      const tooltips = document.body.querySelectorAll('[role="tooltip"]')
+      const tooltip = tooltips[tooltips.length - 1] as HTMLElement | undefined
+      const line = tooltip?.querySelector('[data-testid="upstream-billing-last-error"]')
+      expect(line?.textContent).toContain('admin.accounts.upstreamBilling.errorReason')
+      expect(line?.textContent).toContain('GPT Pro Max')
+    } finally {
+      wrapper.unmount()
+    }
+  })
+
+  it('omits the error line when the snapshot carries no last_error', () => {
+    const wrapper = mount(UpstreamBillingRateCell, {
+      attachTo: document.body,
+      props: {
+        account: makeAccount({
+          extra: {
+            upstream_billing_probe: {
+              status: 'ok',
+              data: billingData,
+              received_at: '2026-07-12T22:00:00Z',
+              fresh_until: '2026-07-12T23:00:00Z',
+              last_attempt_at: '2026-07-12T22:00:00Z',
+              next_probe_at: '2026-07-12T22:30:00Z'
+            }
+          }
+        }),
+        now: Date.parse('2026-07-12T22:10:00Z')
+      }
+    })
+    try {
+      const tooltips = document.body.querySelectorAll('[role="tooltip"]')
+      const tooltip = tooltips[tooltips.length - 1] as HTMLElement | undefined
+      expect(tooltip?.querySelector('[data-testid="upstream-billing-probe-state"]')).not.toBeNull()
+      expect(tooltip?.querySelector('[data-testid="upstream-billing-last-error"]')).toBeNull()
+    } finally {
+      wrapper.unmount()
+    }
+  })
 })

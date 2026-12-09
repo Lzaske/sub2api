@@ -224,6 +224,7 @@ export default {
         noPeakRate: '高峰倍率：未启用',
         effectiveRate: '当前倍率：{value}x',
         updatedAt: '更新时间：{value}',
+        errorReason: '失败原因：{value}',
         nextProbeAt: '下一次探测：{value}',
         lastDetectedRate: '上次探测倍率：{value}x',
         lastDetectedAt: '上次探测时间：{value}',

@@ -610,6 +610,10 @@
                         <span v-if="channel.balance_error" class="ml-1.5 text-xs text-amber-600 dark:text-amber-400" :title="channel.balance_error">
                           {{ t('admin.upstreamMonitor.channels.readFailed') }}
                         </span>
+                        <!-- 金额来自账户钱包、Key 本身不限额时补副行，避免把钱包余额误读成 Key 额度。 -->
+                        <span v-if="channelUnlimitedNote(channel)" class="ml-1.5 text-xs text-gray-400 dark:text-dark-500">
+                          {{ t('admin.upstreamMonitor.wallet.keyUnlimited') }}
+                        </span>
                       </td>
                       <td class="py-1.5 pr-3 tabular-nums">
                         <span
@@ -646,6 +650,9 @@
                     <span class="text-gray-500 dark:text-dark-400">
                       {{ t('admin.upstreamMonitor.channels.balance') }}
                       <span class="text-gray-900 dark:text-gray-100">{{ channelBalanceLabel(channel) }}</span>
+                      <span v-if="channelUnlimitedNote(channel)" class="ml-1 text-gray-400 dark:text-dark-500">
+                        {{ t('admin.upstreamMonitor.wallet.keyUnlimited') }}
+                      </span>
                     </span>
                     <span class="text-gray-500 dark:text-dark-400">
                       {{ t('admin.upstreamMonitor.channels.rate') }}
@@ -1105,6 +1112,11 @@ function channelBalanceLabel(channel: UpstreamMonitorChannel): string {
     default:
       return '—'
   }
+}
+
+// 金额已显示但 Key 不限额时，页面加「Key 不限额」副行。
+function channelUnlimitedNote(channel: UpstreamMonitorChannel): boolean {
+  return resolveChannelBalance(channel).unlimitedNote
 }
 
 // 逐渠道倍率：null → 「—」（title 上给脱敏后的 rate_error）。

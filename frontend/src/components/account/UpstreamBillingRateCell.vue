@@ -43,6 +43,11 @@
           </p>
         </template>
         <p v-else>{{ statusLabel || '-' }}</p>
+        <!-- 探测失败/不支持时把上游原始原因露出来：只写「失败」无法定位是 404、
+             分组名不匹配还是令牌列表取不到。 -->
+        <p v-if="snapshot?.last_error" class="break-words" data-testid="upstream-billing-last-error">
+          {{ t('admin.accounts.upstreamBilling.errorReason', { value: snapshot.last_error }) }}
+        </p>
         <p
           v-if="probeEnabled && globalProbeEnabled !== false && nextProbeAt"
           data-testid="upstream-billing-next-probe"

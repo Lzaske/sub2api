@@ -380,6 +380,7 @@ export default {
         noPeakRate: 'Peak rate: disabled',
         effectiveRate: 'Current rate: {value}x',
         updatedAt: 'Updated: {value}',
+        errorReason: 'Reason: {value}',
         nextProbeAt: 'Next probe: {value}',
         lastDetectedRate: 'Last detected rate: {value}x',
         lastDetectedAt: 'Last detected: {value}',
