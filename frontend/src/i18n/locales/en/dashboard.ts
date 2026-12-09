@@ -396,8 +396,6 @@ export default {
     type: 'Type',
     tokens: 'Tokens',
     cost: 'Cost',
-    inflightReservedHint: 'Not the final price. Reserved balance only.',
-    inflightEstimateHint: 'In-flight estimate; the final cost is billed when the request completes.',
     inflightRunning: 'In progress',
     inflightFold: 'In-flight requests',
     inflightMore: 'Show more',

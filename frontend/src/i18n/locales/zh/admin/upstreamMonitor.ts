@@ -2,7 +2,7 @@ export default {
   upstreamMonitor: {
     title: '上游监控',
     description: '余额、消费、套餐额度、告警、上游倍率与变动记录集中在一页。数据只来自已有的上游探测快照和本地汇总表：页面本身不主动请求上游，点击「立即读取」会触发一次真实探测，也不扫 usage_logs。',
-    balanceNote: '仅统计有效余额快照（已排除读取失败/待重试账号）；New API 优先取 Key 剩余额度（Key 不限额时取账户钱包余额），同钱包多 Key 按账号分别统计',
+    balanceNote: '仅统计有效余额快照（已排除读取失败/待重试账号）；New API 优先取 Key 剩余额度（Key 不限额时取账户钱包余额）；同一站点（相同 base URL）的渠道合并为一行，只展示该站点的一份余额快照——不是各渠道之和，也不是各 Key 额度之和',
     pendingShort: '待重试',
     siteKind: {
       label: '站点类型',
@@ -101,6 +101,8 @@ export default {
       actions: '操作',
       alertEnabledTitle: '已设置余额告警',
       notSampled: '尚未采集',
+      siteChannels: '{count} 个匹配渠道',
+      siteChannelsHint: '同一站点（相同 base URL、同一平台）的渠道合并为一行，余额、状态与倍率取该站点最可信的一份快照（不是各渠道之和）；右侧操作只作用于该行的代表渠道。',
       threshold: '阈值',
       syncOn: '同步已开启',
       observeOnly: '仅观察',

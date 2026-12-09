@@ -104,11 +104,17 @@ type upstreamUsageBalanceRateLimit struct {
 // upstreamBalanceReply 是一次 /v1/usage 请求的结果。failure 记录传输层或
 // 前置校验的失败原因，非 2xx 状态由 upstreamBalanceSnapshotFromResult 按
 // 状态码归类。
+//
+// kind 与 data 只由 new-api 兜底路径填写：kind 是识别出的站点类型
+// （sub2api / newapi / openai_compatible），data 是已经解析好的余额键。
+// 两者都为空时，快照仍按原逻辑解析 body，既有路径行为不变。
 type upstreamBalanceReply struct {
 	body       []byte
 	status     int
 	failure    string
 	retryAfter time.Duration
+	kind       string
+	data       map[string]any
 }
 
 // upstreamBalanceProbeFollowRate 报告倍率请求之后是否还应该请求余额：
@@ -222,6 +228,11 @@ func (s *UpstreamBillingProbeService) fetchBalance(ctx context.Context, account 
 	}
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
 		result.failure = "unsupported"
+		// new-api 系上游没有 /v1/usage；交给兜底路径读取它自己的余额端点。
+		// 兜底全部不可用时仍按 unsupported 处理，保持升级前的行为。
+		if fallback, fallbackErr := s.fallbackBalanceNewAPI(ctx, account, normalizedBaseURL, proxyURL, now, result); fallbackErr == nil && fallback.kind != "" {
+			return fallback, nil
+		}
 		return result, errBalanceUnsupported
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -229,6 +240,15 @@ func (s *UpstreamBillingProbeService) fetchBalance(ctx context.Context, account 
 		return result, nil
 	}
 	result.body = body
+	// 200 不等于契约成立：new-api 错误信封、维护页或其它 JSON 也会是 2xx。
+	// 只有在 body 不是 Sub2API usage 契约时才尝试 new-api 兜底；上游明确判
+	// Key 无效（isValid=false）时不再换端点。
+	if _, parseErr := parseUpstreamBalanceResponse(body); parseErr != nil && !errors.Is(parseErr, errUpstreamBalanceInvalidKey) {
+		if fallback, fallbackErr := s.fallbackBalanceNewAPI(ctx, account, normalizedBaseURL, proxyURL, now, result); fallbackErr == nil && fallback.kind != "" {
+			return fallback, nil
+		}
+	}
+	result.kind = upstreamKindSub2API
 	return result, nil
 }
 
@@ -249,7 +269,11 @@ func upstreamBalanceSnapshotFromResult(
 		case result.status < 200 || result.status >= 300:
 			reason = upstreamBalanceFailureReason(result.status)
 		default:
-			data, err := parseUpstreamBalanceResponse(result.body)
+			data := result.data
+			var err error
+			if data == nil {
+				data, err = parseUpstreamBalanceResponse(result.body)
+			}
 			if err == nil {
 				return &UpstreamBalanceSnapshot{
 					Status:        UpstreamBillingProbeStatusOK,

@@ -52,7 +52,10 @@ const upstreamMonitorListCTE = `
 WITH src AS (
   SELECT a.id, a.name, COALESCE(a.notes,'') AS notes, a.platform, a.type, a.status,
          a.extra->'upstream_billing_probe' AS probe,
-         a.extra->>'upstream_billing_rate_sync_enabled' AS rate_sync_text
+         a.extra->>'upstream_billing_rate_sync_enabled' AS rate_sync_text,
+         -- site 是账号 base_url 的主机名：同一站点的多个渠道共用同一份站点余额，
+         -- 显示时要合并成一行。去掉协议与路径，保留端口（不同端口的部署是不同站点）。
+         COALESCE(lower(regexp_replace(regexp_replace(btrim(COALESCE(a.credentials->>'base_url','')), '^[A-Za-z][A-Za-z0-9+.-]*://', ''), '[/?#].*$', '')), '') AS site
   FROM accounts a
   WHERE a.deleted_at IS NULL
     AND ($1 = '' OR a.platform = $1)
@@ -60,7 +63,7 @@ WITH src AS (
     AND ($3 = '' OR a.status = $3)
     AND ($4 = '' OR a.name ILIKE '%' || $4 || '%' OR COALESCE(a.notes,'') ILIKE '%' || $4 || '%' OR ($6::bigint > 0 AND a.id = $6::bigint))
 ), shaped AS (
-  SELECT id, name, notes, platform, type, status, rate_sync_text,
+  SELECT id, name, notes, platform, type, status, rate_sync_text, site,
     NULLIF(probe->>'upstream_kind','') AS upstream_kind,
     NULLIF(probe->'balance'->'data'->>'remaining','') AS balance_text,
     NULLIF(probe->'balance'->'data'->>'wallet_balance','') AS wallet_balance_text,
@@ -81,6 +84,10 @@ WITH src AS (
   FROM src
 ), valued AS (
   SELECT *,
+    -- 同一站点归组；必须带上平台维度，否则官方账号与自建兼容账号因为共用
+    -- 同一个 base_url 会被静默并成一行。没有 base_url 的账号各自成组，用
+    -- 账号 id 兜底。
+    CASE WHEN site = '' THEN 'account:'||id::text ELSE platform||':'||site END AS group_key,
     CASE WHEN balance_text ~ '^-?[0-9]+(\.[0-9]+)?$' THEN balance_text::numeric END AS balance_num,
     CASE WHEN wallet_balance_text ~ '^-?[0-9]+(\.[0-9]+)?$' THEN wallet_balance_text::numeric END AS wallet_balance_num,
     COALESCE(
@@ -93,6 +100,8 @@ WITH src AS (
 const upstreamMonitorOverviewCTE = `
 WITH shaped AS (
   SELECT id, name, COALESCE(notes, '') AS notes, platform, type, status,
+    -- 与列表 CTE 完全相同的站点归组口径，保证合计与列表一致。
+    COALESCE(lower(regexp_replace(regexp_replace(btrim(COALESCE(credentials->>'base_url','')), '^[A-Za-z][A-Za-z0-9+.-]*://', ''), '[/?#].*$', '')), '') AS site,
     NULLIF(extra->'upstream_billing_probe'->>'upstream_kind','') AS upstream_kind,
     NULLIF(extra->'upstream_billing_probe'->'balance'->'data'->>'remaining','') AS balance_text,
     NULLIF(extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_balance','') AS wallet_balance_text,
@@ -115,6 +124,10 @@ WITH shaped AS (
   WHERE deleted_at IS NULL
 ), valued AS (
   SELECT *,
+    -- 同一站点归组；必须带上平台维度，否则官方账号与自建兼容账号因为共用
+    -- 同一个 base_url 会被静默并成一行。没有 base_url 的账号各自成组，用
+    -- 账号 id 兜底。
+    CASE WHEN site = '' THEN 'account:'||id::text ELSE platform||':'||site END AS group_key,
     CASE WHEN balance_text ~ '^-?[0-9]+(\.[0-9]+)?$' THEN balance_text::numeric END AS balance_num,
     CASE WHEN wallet_balance_text ~ '^-?[0-9]+(\.[0-9]+)?$' THEN wallet_balance_text::numeric END AS wallet_balance_num,
     COALESCE(
@@ -151,13 +164,71 @@ func upstreamMonitorOrder(sort string) string {
 	}
 }
 
+// upstreamMonitorGroupPickOrder 决定同一站点（加平台维度）有多个渠道时用哪一行
+// 代表该站点：先按余额状态健康度；健康度相同则「新鲜窗口未过期」的优先，再按
+// 采样时间新的优先；最后按账号 id 稳定排序。列表与币种合计共用这一份排序，
+// 两次查询因此一定选中同一行。
+const upstreamMonitorGroupPickOrder = `CASE COALESCE(v.balance_status,'unknown')
+      WHEN 'ok' THEN 0 WHEN 'pending' THEN 1 WHEN 'stale' THEN 2
+      WHEN 'unsupported' THEN 3 WHEN 'failed' THEN 4 ELSE 5 END,
+      CASE WHEN v.balance_fresh_until ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
+             AND v.balance_fresh_until::timestamptz >= NOW() THEN 0 ELSE 1 END,
+      v.balance_received_at DESC NULLS LAST, v.id ASC`
+
+// upstreamMonitorListQuery 组装列表查询：先按状态筛选，再按站点归组统计渠道数
+// （counted，统计的是符合当前筛选条件的渠道数），每组留一行代表（picked），
+// 最后按页面排序、分页。searchID > 0 时（按 #id 搜索）让被搜中的渠道优先当
+// 代表行，用户看到的就是他搜的那一条。
+func upstreamMonitorListQuery(orderClause string, searchID int64) string {
+	searchPriority := ""
+	if searchID > 0 {
+		searchPriority = "(v.id = $6::bigint) DESC, "
+	}
+	return upstreamMonitorListCTE + `
+, counted AS (
+  SELECT v.*, COUNT(*) OVER (PARTITION BY v.group_key) AS site_channels
+  FROM valued v
+  WHERE TRUE` + upstreamMonitorStatusFilter + `
+), picked AS (
+  SELECT DISTINCT ON (v.group_key) v.*
+  FROM counted v
+  ORDER BY v.group_key, ` + searchPriority + upstreamMonitorGroupPickOrder + `
+)
+SELECT` + upstreamMonitorSelectColumns + `,
+  v.site, v.site_channels
+FROM picked v
+LEFT JOIN upstream_monitor_state st ON st.account_id = v.id
+LEFT JOIN upstream_monitor_alert_rules ar ON ar.account_id = v.id
+ORDER BY ` + orderClause + `
+LIMIT $7 OFFSET $8`
+}
+
+// upstreamMonitorCurrencyQuery 按站点去重后按币种合计：同一站点的多个渠道共用
+// 一份余额，不能按渠道数重复累加。
+func upstreamMonitorCurrencyQuery() string {
+	return upstreamMonitorOverviewCTE + `
+SELECT COALESCE(per_group.unit,''), SUM(per_group.balance)::float8, COUNT(*)
+FROM (
+  SELECT DISTINCT ON (v.group_key)
+    COALESCE(v.unit,'') AS unit,
+    v.effective_balance_num AS balance
+  FROM valued v
+  WHERE v.effective_balance_num IS NOT NULL
+    AND COALESCE(v.balance_status, '') NOT IN ('', 'failed', 'unsupported', 'pending')
+  ORDER BY v.group_key, ` + upstreamMonitorGroupPickOrder + `
+) per_group
+GROUP BY COALESCE(per_group.unit,'')
+ORDER BY SUM(per_group.balance) DESC`
+}
+
 func (r *upstreamMonitorRepository) ListAccounts(ctx context.Context, filter service.UpstreamMonitorFilter) ([]service.UpstreamMonitorAccount, int64, error) {
 	search := strings.TrimSpace(filter.Search)
 	searchID, _ := parsePositiveSearchID(search)
 	args := []any{filter.Platform, filter.AccountType, filter.AccountStatus, search, filter.BalanceStatus, searchID}
 	var total int64
+	// total 是分组后的行数：同一站点多个渠道算一行，与列表分页保持一致。
 	if err := r.db.QueryRowContext(ctx, upstreamMonitorListCTE+`
-SELECT COUNT(*) FROM valued v WHERE TRUE`+upstreamMonitorStatusFilter, args...).Scan(&total); err != nil {
+SELECT COUNT(DISTINCT v.group_key) FROM valued v WHERE TRUE`+upstreamMonitorStatusFilter, args...).Scan(&total); err != nil {
 		return nil, 0, err
 	}
 	if total == 0 {
@@ -169,14 +240,9 @@ SELECT COUNT(*) FROM valued v WHERE TRUE`+upstreamMonitorStatusFilter, args...).
 	if searchID > 0 {
 		orderClause = "(v.id = $6::bigint) DESC, " + orderClause
 	}
-	query := upstreamMonitorListCTE + `
-SELECT` + upstreamMonitorSelectColumns + `
-FROM valued v
-LEFT JOIN upstream_monitor_state st ON st.account_id = v.id
-LEFT JOIN upstream_monitor_alert_rules ar ON ar.account_id = v.id
-WHERE TRUE` + upstreamMonitorStatusFilter + `
-ORDER BY ` + orderClause + `
-LIMIT $7 OFFSET $8`
+	// 同一站点的多个渠道先合成一行（picked），再按页面排序、分页；
+	// site_channels 报告这一行代表了多少个渠道。
+	query := upstreamMonitorListQuery(orderClause, searchID)
 	rows, err := r.db.QueryContext(ctx, query, pageArgs...)
 	if err != nil {
 		return nil, 0, err
@@ -185,7 +251,7 @@ LIMIT $7 OFFSET $8`
 
 	items := make([]service.UpstreamMonitorAccount, 0, filter.PageSize)
 	for rows.Next() {
-		item, err := scanUpstreamMonitorAccount(rows)
+		item, err := scanUpstreamMonitorAccountGrouped(rows)
 		if err != nil {
 			return nil, 0, err
 		}
@@ -194,7 +260,28 @@ LIMIT $7 OFFSET $8`
 	return items, total, rows.Err()
 }
 
+// scanUpstreamMonitorAccount 读取检测快照的公共列（详情、优先处理列表用）。
 func scanUpstreamMonitorAccount(row scannable) (service.UpstreamMonitorAccount, error) {
+	return scanUpstreamMonitorAccountRow(row)
+}
+
+// scanUpstreamMonitorAccountGrouped 读取列表查询在末尾多出的站点合并列：
+// site 是归组用的主机名，site_channels 是这一行代表了多少个渠道。
+func scanUpstreamMonitorAccountGrouped(row scannable) (service.UpstreamMonitorAccount, error) {
+	var site sql.NullString
+	var siteChannels sql.NullInt64
+	item, err := scanUpstreamMonitorAccountRow(row, &site, &siteChannels)
+	if err != nil {
+		return item, err
+	}
+	item.Site = site.String
+	if siteChannels.Valid {
+		item.SiteChannels = siteChannels.Int64
+	}
+	return item, nil
+}
+
+func scanUpstreamMonitorAccountRow(row scannable, extra ...any) (service.UpstreamMonitorAccount, error) {
 	var item service.UpstreamMonitorAccount
 	var notes, upstreamKind sql.NullString
 	var balanceText, walletBalanceText, walletStatus, unitAssumedText, unit, unlimitedText, balanceStatus, balanceRead, balanceFresh, balanceErr sql.NullString
@@ -203,12 +290,14 @@ func scanUpstreamMonitorAccount(row scannable) (service.UpstreamMonitorAccount, 
 	var alertThreshold sql.NullFloat64
 	var alertEnabled bool
 	var balanceJSON sql.NullString
-	err := row.Scan(
+	dest := []any{
 		&item.AccountID, &item.Name, &notes, &item.Platform, &item.Type, &item.Status, &upstreamKind,
 		&balanceText, &walletBalanceText, &walletStatus, &unitAssumedText, &unit, &unlimitedText, &balanceStatus, &balanceRead, &balanceFresh, &balanceErr,
 		&rateText, &rateStatus, &rateRead, &rateErr, &rateSynced, &rateSync, &lastSample,
 		&alertThreshold, &alertEnabled, &balanceJSON,
-	)
+	}
+	dest = append(dest, extra...)
+	err := row.Scan(dest...)
 	if err != nil {
 		return item, err
 	}
@@ -279,13 +368,8 @@ FROM valued v`).Scan(
 		return overview, err
 	}
 
-	currencyRows, err := r.db.QueryContext(ctx, upstreamMonitorOverviewCTE+`
-SELECT COALESCE(v.unit,''), SUM(v.effective_balance_num)::float8, COUNT(*)
-FROM valued v
-WHERE v.effective_balance_num IS NOT NULL
-  AND COALESCE(v.balance_status, '') NOT IN ('', 'failed', 'unsupported', 'pending')
-GROUP BY COALESCE(v.unit,'')
-ORDER BY SUM(v.effective_balance_num) DESC`)
+	// 合计按站点去重：同一站点的多个渠道共用一份余额，不能按渠道数重复累加。
+	currencyRows, err := r.db.QueryContext(ctx, upstreamMonitorCurrencyQuery())
 	if err != nil {
 		return overview, err
 	}

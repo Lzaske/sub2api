@@ -105,6 +105,12 @@ type UpstreamMonitorAccount struct {
 	LastSampledAt   *time.Time `json:"last_sampled_at,omitempty"`
 	AlertThreshold  *float64   `json:"alert_threshold,omitempty"`
 	AlertEnabled    bool       `json:"alert_enabled"`
+	// Site 是账号 base_url 的主机名（去掉协议与路径）。同一个 Site 的多个渠道
+	// 共用一份站点余额，列表与合计都按 Site 合并，避免同一份钱被重复显示。
+	Site string `json:"site,omitempty"`
+	// SiteChannels 是这一行代表的渠道数：仅当列表已按 Site 合并时才有值；
+	// 大于 1 表示这一行是某个站点的合并行。
+	SiteChannels int64 `json:"site_channels,omitempty"`
 	// Usage is the plan, quota windows and expiry already present in the
 	// stored balance snapshot; it is nil for upstreams that report none.
 	Usage *UpstreamUsageSummary `json:"usage,omitempty"`

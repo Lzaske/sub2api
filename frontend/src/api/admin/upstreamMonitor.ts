@@ -28,6 +28,10 @@ export interface UpstreamMonitorAccount {
   balance_read_at: string | null
   balance_fresh_until: string | null
   balance_error?: string
+  // Site 是账号 base_url 的主机名。同一个 Site 的多个渠道共用一份站点余额，
+  // 列表与合计都已按 Site 合并，SiteChannels 是这一行代表的渠道数。
+  site?: string
+  site_channels?: number
   rate: number | null
   rate_status?: string
   rate_synced?: number | null

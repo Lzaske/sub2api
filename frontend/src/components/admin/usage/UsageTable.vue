@@ -224,11 +224,8 @@
           <div class="text-sm">
             <div class="flex items-center gap-1.5">
               <span v-if="row.inflight" class="inline-flex items-center rounded-sm px-1.5 py-px text-[11px] font-semibold leading-tight bg-amber-100 text-amber-700 ring-1 ring-inset ring-amber-200 dark:bg-amber-500/20 dark:text-amber-300 dark:ring-amber-500/30"
-                :title="row.cost_is_estimate ? t('usage.inflightEstimateHint') : t('usage.inflightReservedHint')"
               >{{ t('usage.inflightRunning') }}</span>
-              <span v-if="row.inflight && row.cost_is_estimate" class="font-medium text-green-600 dark:text-green-400" :title="t('usage.inflightEstimateHint')">≈ ${{ formatInflightCost(row.actual_cost) }}</span>
-              <span v-else-if="row.inflight" class="font-medium text-green-600 dark:text-green-400" :title="t('usage.inflightReservedHint')">≤ ${{ formatInflightCost(row.reserved_amount) }}</span>
-              <span v-else class="font-medium text-green-600 dark:text-green-400">${{ row.actual_cost?.toFixed(6) || '0.000000' }}</span>
+              <span v-if="!row.inflight" class="font-medium text-green-600 dark:text-green-400">${{ row.actual_cost?.toFixed(6) || '0.000000' }}</span>
               <span
                 v-if="row.long_context_billing_applied"
                 data-testid="long-context-billing-marker"
@@ -760,14 +757,6 @@ const getRequestTypeBadgeClass = (row: AdminUsageLog): string => {
 
 const formatUserAgent = (ua: string): string => {
   return ua
-}
-
-// 在途费用金额通常只有几分之一美分，固定 6 位会显示成 0.000000；
-// 小于 1e-6 时改用 8 位，保持可读。
-const formatInflightCost = (value: number | null | undefined): string => {
-  const v = value ?? 0
-  if (v > 0 && v < 1e-6) return v.toFixed(8)
-  return v.toFixed(6)
 }
 
 // 超过 1 分钟简化为 "Xm Ys"，免去人工换算（超过 1 小时再进位为 "Xh Ym"）

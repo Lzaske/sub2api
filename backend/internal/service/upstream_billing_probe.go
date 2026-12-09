@@ -114,7 +114,12 @@ type UpstreamBillingProbeSettings struct {
 // UpstreamBillingProbeSnapshot is persisted in accounts.extra. Data is kept as
 // a sanitized map so future response fields do not require a database change.
 type UpstreamBillingProbeSnapshot struct {
-	Status        string         `json:"status"`
+	Status string `json:"status"`
+	// UpstreamKind is the balance endpoint family the balance probe recognised
+	// from the API key alone (sub2api / newapi / openai_compatible). It lives
+	// next to Status rather than inside the balance so the upstream monitor
+	// reads it with probe->>'upstream_kind'. Empty means not identified yet.
+	UpstreamKind  string         `json:"upstream_kind,omitempty"`
 	Data          map[string]any `json:"data,omitempty"`
 	ReceivedAt    *time.Time     `json:"received_at,omitempty"`
 	FreshUntil    *time.Time     `json:"fresh_until,omitempty"`
@@ -948,6 +953,11 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(
 			return nil, err
 		}
 		balance := upstreamBalanceSnapshotFromResult(reply, previousBalance, balanceIntervalMinutes, now)
+		if balance.Status == UpstreamBillingProbeStatusOK && reply.kind != "" {
+			// 只有真正读到余额时才记录站点类型：失败快照沿用上一轮的类型，
+			// 免得一次网络抖动就把已识别的 new-api 站点显示成未识别。
+			snapshot.UpstreamKind = reply.kind
+		}
 		switch balance.Status {
 		case UpstreamBillingProbeStatusOK:
 			balance.NextProbeAt = probeTimePtr(now.Add(nextProbeDelay(balanceIntervalMinutes, 0)))
@@ -965,6 +975,12 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(
 		if previousBalance != nil {
 			balanceNext = previousBalance.NextProbeAt
 		}
+	}
+	// 本轮的快照可能是倍率段新建的（余额段被跳过），也可能是失败快照：
+	// 站点类型只在真正读到余额时才会重新写，所以这里把上一轮已识别的类型
+	// 带回来，免得「只跑倍率」或失败的一轮把 newapi 显示成未识别。
+	if snapshot.UpstreamKind == "" && previous != nil {
+		snapshot.UpstreamKind = previous.UpstreamKind
 	}
 
 	reconcileUpstreamBillingProbeSchedule(
@@ -1001,6 +1017,7 @@ func reuseUpstreamBillingProbeSnapshot(previous *UpstreamBillingProbeSnapshot) *
 	}
 	return &UpstreamBillingProbeSnapshot{
 		Status:               previous.Status,
+		UpstreamKind:         previous.UpstreamKind,
 		Data:                 previous.Data,
 		ReceivedAt:           previous.ReceivedAt,
 		FreshUntil:           previous.FreshUntil,
@@ -1098,6 +1115,7 @@ func upstreamBillingProbeFailureSnapshot(
 		RateNextProbeAt: probeTimePtr(nextProbeAt),
 	}
 	if previous != nil {
+		snapshot.UpstreamKind = previous.UpstreamKind
 		snapshot.Data = previous.Data
 		snapshot.ReceivedAt = previous.ReceivedAt
 		snapshot.FreshUntil = previous.FreshUntil

@@ -2,7 +2,7 @@ export default {
   upstreamMonitor: {
     title: 'Upstream Monitor',
     description: 'Balances, spend, plan quotas, alerts and upstream rates in one place. Everything reads the existing probe snapshots plus local rollups: the page makes no upstream calls by itself, "Read now" triggers one real probe, and it never scans usage_logs.',
-    balanceNote: 'Includes valid balance snapshots only (failed and pending reads excluded); New API counts key remaining quota first and falls back to the account wallet balance when the key is unlimited, counted per account when keys share a wallet',
+    balanceNote: 'Includes valid balance snapshots only (failed and pending reads excluded); New API counts key remaining quota first and falls back to the account wallet balance when the key is unlimited; channels sharing one site (same base URL) are merged into one row that shows a single snapshot of the site — not the sum of all channels or keys',
     pendingShort: 'Pending',
     siteKind: {
       label: 'Site type',
@@ -101,6 +101,8 @@ export default {
       actions: 'Actions',
       alertEnabledTitle: 'Balance alert enabled',
       notSampled: 'Not sampled yet',
+      siteChannels: '{count} matching channels',
+      siteChannelsHint: 'Channels sharing this site (same base URL and platform) are merged into one row; the balance, status and rate come from the most reliable single snapshot of the site (not a sum over channels). Row actions apply to the representative channel only.',
       threshold: 'Threshold',
       syncOn: 'Sync on',
       observeOnly: 'Observe only',

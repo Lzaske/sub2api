@@ -351,6 +351,18 @@
             <p v-if="row.notes" class="truncate text-xs tabular-nums text-gray-500 dark:text-dark-400">
               #{{ row.account_id }} · {{ row.platform }} · {{ row.type }}
             </p>
+            <p
+              v-if="row.site && (row.site_channels ?? 1) > 1"
+              class="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-gray-500 dark:text-dark-400"
+            >
+              <span class="min-w-0 truncate">{{ row.site }}</span>
+              <span
+                class="badge badge-gray shrink-0"
+                :title="t('admin.upstreamMonitor.table.siteChannelsHint')"
+              >
+                {{ t('admin.upstreamMonitor.table.siteChannels', { count: row.site_channels ?? 1 }) }}
+              </span>
+            </p>
           </template>
 
           <template #cell-balance="{ row }">
