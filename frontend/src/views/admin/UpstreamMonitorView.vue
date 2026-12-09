@@ -500,6 +500,15 @@
 
           <template #cell-rate="{ row }">
             <p class="tabular-nums">{{ row.rate === null ? '—' : `× ${row.rate.toFixed(4)}` }}</p>
+            <!-- new-api 倍率失败写的是 unsupported，不会走下面的 failed 红色分支；
+                 没有倍率但有原因时用灰色小字露出来，不然页面只剩一个「—」。 -->
+            <p
+              v-if="row.rate === null && row.rate_error && row.rate_status !== 'failed'"
+              class="max-w-xs truncate text-xs text-gray-500 dark:text-dark-400"
+              :title="row.rate_error"
+            >
+              {{ row.rate_error }}
+            </p>
             <p
               v-if="row.rate_status === 'failed'"
               class="text-xs tabular-nums text-red-600 dark:text-red-400"

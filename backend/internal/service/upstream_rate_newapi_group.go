@@ -155,32 +155,118 @@ func parseUpstreamNewAPIMgmtUserGroup(body []byte) (string, error) {
 	return group, nil
 }
 
-// parseUpstreamNewAPIMgmtGroupRatio 从 groups 响应里取 data[group].ratio。
-// 分组不存在、ratio 缺失或不是有限非负数都算取不到：绝不返回 0/1.0 伪装。
-func parseUpstreamNewAPIMgmtGroupRatio(body []byte, group string) (float64, string, error) {
+// parseUpstreamNewAPIGroupNames 把一个 group 字段拆成分组名列表。实测合聚 API
+// （cdn.hejuapi.com）的令牌 group 是数组字面量的字符串：
+//
+//	"group": "[\"GPT Pro Max\",\"GPT K12\",\"GPT-image-2\"]"
+//
+// 整串拿去查 groups 表必然 miss。这里拆成多个名字；首字符不是 '[' 的按单名
+// 处理（老站点行为不变），坏数组字面量退回整串当单名，绝不 panic。
+func parseUpstreamNewAPIGroupNames(raw string) []string {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if trimmed[0] != '[' {
+		return []string{trimmed}
+	}
+	var names []string
+	if err := json.Unmarshal([]byte(trimmed), &names); err != nil {
+		return []string{trimmed}
+	}
+	out := make([]string, 0, len(names))
+	for _, name := range names {
+		if cleaned := strings.TrimSpace(name); cleaned != "" {
+			out = append(out, cleaned)
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
+}
+
+// parseUpstreamNewAPIMgmtGroupRatios 从 groups 响应里一次查多个分组名。
+//
+// 返回可用分组的**最大**比值（多分组按最坏情况展示，避免低估成本）、每个可用
+// 分组的 名字→比值、非空描述，以及没查到的名字。只要有一个可用就不报错；全部
+// 查不到才报错，且错误串逐个列出缺失的名字，排障时能直接看出是哪几个名字不对。
+func parseUpstreamNewAPIMgmtGroupRatios(
+	body []byte,
+	names []string,
+) (float64, map[string]float64, []string, []string, error) {
+	if len(names) == 0 {
+		return 0, nil, nil, nil, fmt.Errorf("new-api group names are empty")
+	}
 	var response upstreamNewAPIMgmtGroupsResponse
 	if err := json.Unmarshal(body, &response); err != nil {
-		return 0, "", err
+		return 0, nil, nil, nil, err
 	}
 	if response.Success != nil && !*response.Success {
-		return 0, "", fmt.Errorf("new-api management api returned success=false")
+		return 0, nil, nil, nil, fmt.Errorf("new-api management api returned success=false")
 	}
-	raw, ok := response.Data[group]
-	if !ok {
-		return 0, "", fmt.Errorf("new-api group %q is not listed", group)
+	ratios := make(map[string]float64, len(names))
+	descs := make([]string, 0, len(names))
+	missing := make([]string, 0, len(names))
+	absent := 0
+	for _, name := range names {
+		raw, ok := response.Data[name]
+		if !ok {
+			absent++
+			missing = append(missing, name)
+			continue
+		}
+		var entry upstreamNewAPIMgmtGroupEntry
+		if err := json.Unmarshal(raw, &entry); err != nil || !entry.Ratio.Valid || entry.Ratio.Value < 0 {
+			// 分组值不是对象（例如 "notobject"）或 ratio 不可用：只这一组算缺失。
+			missing = append(missing, name)
+			continue
+		}
+		ratios[name] = entry.Ratio.Value
+		if entry.Desc.Valid {
+			if text := sanitizeUpstreamBalanceText(entry.Desc.Value, upstreamNewAPIRateMaxGroupRunes); text != "" {
+				descs = append(descs, text)
+			}
+		}
 	}
-	var entry upstreamNewAPIMgmtGroupEntry
-	if err := json.Unmarshal(raw, &entry); err != nil {
-		// 分组值不是对象（例如 "notobject"）属于结构性坏值：只让这一组不可用。
-		return 0, "", fmt.Errorf("new-api group %q carries no usable ratio", group)
+	if len(ratios) > 0 {
+		maxRatio := -1.0
+		for _, value := range ratios {
+			if value > maxRatio {
+				maxRatio = value
+			}
+		}
+		return maxRatio, ratios, descs, missing, nil
 	}
-	ratio := entry.Ratio.Value
-	if !entry.Ratio.Valid || ratio < 0 {
-		return 0, "", fmt.Errorf("new-api group %q carries no usable ratio", group)
+	if len(names) == 1 {
+		if absent == 1 {
+			return 0, nil, nil, missing, fmt.Errorf("new-api group %q is not listed", names[0])
+		}
+		return 0, nil, nil, missing, fmt.Errorf("new-api group %q carries no usable ratio", names[0])
+	}
+	return 0, nil, nil, missing, fmt.Errorf("new-api groups %s are not listed or carry no usable ratio",
+		upstreamNewAPIQuoteGroupNames(missing))
+}
+
+// upstreamNewAPIQuoteGroupNames 把分组名逐个加引号连接，用于错误串里列出缺失项。
+func upstreamNewAPIQuoteGroupNames(names []string) string {
+	quoted := make([]string, 0, len(names))
+	for _, name := range names {
+		quoted = append(quoted, strconv.Quote(name))
+	}
+	return strings.Join(quoted, ", ")
+}
+
+// parseUpstreamNewAPIMgmtGroupRatio 是单名版本，错误口径与旧行为逐字一致。
+// 分组不存在、ratio 缺失或不是有限非负数都算取不到：绝不返回 0/1.0 伪装。
+func parseUpstreamNewAPIMgmtGroupRatio(body []byte, group string) (float64, string, error) {
+	ratio, _, descs, _, err := parseUpstreamNewAPIMgmtGroupRatios(body, []string{group})
+	if err != nil {
+		return 0, "", err
 	}
 	desc := ""
-	if entry.Desc.Valid {
-		desc = sanitizeUpstreamBalanceText(entry.Desc.Value, upstreamNewAPIRateMaxGroupRunes)
+	if len(descs) > 0 {
+		desc = descs[0]
 	}
 	return ratio, desc, nil
 }
@@ -337,9 +423,22 @@ func upstreamNewAPITokensURL(baseURL string, page, size int) string {
 		upstreamSiteRootURL(baseURL, upstreamNewAPIMgmtTokensPath), page, size)
 }
 
+// upstreamNewAPITokenMatch 是一次令牌列表查找的结果。
+type upstreamNewAPITokenMatch struct {
+	// Names 是命中令牌声明的分组名。令牌的 group 可能是数组字面量字符串
+	// （实测合聚 API），这里已拆成多个名字，调用方按逗号连接展示。
+	Names []string
+	// Total 是站点声明的令牌总数（缺省等于本页条数）。
+	Total int
+	// Matched 是命中条数：明文全等或掩码命中各算 1。
+	Matched int
+	// Status 是最后一次 /api/token/ 的 http 码，用于错误串。
+	Status int
+}
+
 // fetchNewAPIUpstreamTokenGroup 按账号自己的推理 Key 在令牌列表里找到那条令牌，
-// 返回它所属分组名。total 大于本页条数时继续翻页（上限 upstreamNewAPITokenMaxPages
-// 页）。返回最后一次 http 码（不含令牌）用于错误串。
+// 返回它声明的一组分组名、列表总数与命中条数。total 大于本页条数时继续翻页
+// （上限 upstreamNewAPITokenMaxPages 页）。http 码不含令牌，只用于错误串。
 //
 // 匹配两段：
 //  1. 明文快路径：任意一页上全等命中即返回（保留原行为，命中即停）。
@@ -351,46 +450,54 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamTokenGroup(
 	account *Account,
 	proxyURL, baseURL, token, uid, accountKey string,
 	now time.Time,
-) (string, int, error) {
-	lastStatus := 0
-	maskedGroups := make([]string, 0, 2)
+) (upstreamNewAPITokenMatch, error) {
+	match := upstreamNewAPITokenMatch{}
+	maskedHits := make([][]string, 0, 2)
+	maskedCount := 0
 	for page := 1; page <= upstreamNewAPITokenMaxPages; page++ {
 		reply := s.fetchUpstreamMgmtEndpoint(ctx, account, proxyURL,
 			upstreamNewAPITokensURL(baseURL, page, upstreamNewAPITokenPageSize),
 			token, uid, upstreamNewAPITokenListMaxBodyBytes, now)
-		lastStatus = reply.status
+		match.Status = reply.status
 		if reply.failure != "" || reply.status < 200 || reply.status >= 300 {
-			return "", lastStatus, fmt.Errorf("new-api token list unavailable")
+			return match, fmt.Errorf("new-api token list unavailable")
 		}
 		entries, total, err := parseUpstreamNewAPITokens(reply.body)
 		if err != nil {
-			return "", lastStatus, fmt.Errorf("new-api token list unparsable")
+			return match, fmt.Errorf("new-api token list unparsable")
+		}
+		if total > match.Total {
+			match.Total = total
 		}
 		for _, entry := range entries {
 			if entry.Key == nil || entry.Group == nil {
 				continue
 			}
-			group := strings.TrimSpace(*entry.Group)
-			if upstreamNewAPITokenKeyMatches(accountKey, *entry.Key) {
-				if group != "" {
-					return group, lastStatus, nil
-				}
+			names := parseUpstreamNewAPIGroupNames(*entry.Group)
+			if len(names) == 0 {
 				continue
 			}
-			if group != "" && upstreamNewAPITokenKeyMaskMatches(accountKey, *entry.Key) {
-				maskedGroups = append(maskedGroups, group)
+			if upstreamNewAPITokenKeyMatches(accountKey, *entry.Key) {
+				match.Names = names
+				match.Matched = maskedCount + 1
+				return match, nil
+			}
+			if upstreamNewAPITokenKeyMaskMatches(accountKey, *entry.Key) {
+				maskedCount++
+				maskedHits = append(maskedHits, names)
 			}
 		}
 		if len(entries) == 0 || total <= page*upstreamNewAPITokenPageSize {
 			break
 		}
 	}
+	match.Matched = maskedCount
 	// 掩码只能确认「前 4 + 后 4」，必须唯一命中才敢认；多命中说明掩码在该站点不够
 	// 区分，宁可退回兜底也不猜。
-	if len(maskedGroups) == 1 {
-		return maskedGroups[0], lastStatus, nil
+	if len(maskedHits) == 1 {
+		match.Names = maskedHits[0]
 	}
-	return "", lastStatus, nil
+	return match, nil
 }
 
 // upstreamNewAPIRateTarget 解析分组倍率请求的目标：站点根地址与代理。口径与
@@ -442,7 +549,7 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamGroupRate(
 	}
 
 	codes := make([]string, 0, 4)
-	group := ""
+	names := []string{}
 	groupErr := ""
 	lastStatus := 0
 
@@ -453,19 +560,26 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamGroupRate(
 	if accountKey == "" {
 		codes = append(codes, "tokens=no-key")
 	} else {
-		tokenGroup, status, tokenErr := s.fetchNewAPIUpstreamTokenGroup(
+		match, tokenErr := s.fetchNewAPIUpstreamTokenGroup(
 			ctx, account, proxyURL, baseURL, token, uid, accountKey, now)
-		lastStatus = status
-		codes = append(codes, fmt.Sprintf("tokens=%d", status))
-		if tokenErr == nil && tokenGroup != "" {
-			group = tokenGroup
-		} else if tokenErr != nil {
+		lastStatus = match.Status
+		if tokenErr != nil {
+			// 列表本身没取到/没解析：matched/total 没有意义，只留 http 码。
+			codes = append(codes, fmt.Sprintf("tokens=%d", match.Status))
 			groupErr = "token list:" + tokenErr.Error()
+		} else {
+			// matched/total 让下一次失败时错误串自己说清是「没匹配上」还是
+			// 「匹配上了但分组表里没有」，不必再靠查库猜。
+			codes = append(codes, fmt.Sprintf("tokens=%d matched=%d total=%d",
+				match.Status, match.Matched, match.Total))
+			if len(match.Names) > 0 {
+				names = match.Names
+			}
 		}
 	}
 
 	// ② 兜底：/api/user/self 的 data.group（该用户默认分组）。
-	if group == "" {
+	if len(names) == 0 {
 		selfReply := s.fetchUpstreamMgmtEndpoint(ctx, account, proxyURL,
 			upstreamSiteRootURL(baseURL, upstreamNewAPIMgmtSelfPath), token, uid,
 			upstreamNewAPIMgmtMaxBodyBytes, now)
@@ -477,7 +591,9 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamGroupRate(
 		codes = append(codes, code)
 		if selfReply.failure == "" && selfReply.status >= 200 && selfReply.status < 300 {
 			if parsed, parseErr := parseUpstreamNewAPIMgmtUserGroup(selfReply.body); parseErr == nil {
-				group = parsed
+				if selfNames := parseUpstreamNewAPIGroupNames(parsed); len(selfNames) > 0 {
+					names = selfNames
+				}
 			} else if groupErr == "" {
 				groupErr = "group:" + parseErr.Error()
 			}
@@ -486,7 +602,7 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamGroupRate(
 		}
 	}
 
-	if group == "" {
+	if len(names) == 0 {
 		if groupErr == "" {
 			groupErr = "group:no usable group"
 		}
@@ -508,7 +624,7 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamGroupRate(
 		return nil, detail, groupsReply.status,
 			fmt.Errorf("new-api group ratios unavailable (%s)", detail)
 	}
-	ratio, desc, err := parseUpstreamNewAPIMgmtGroupRatio(groupsReply.body, group)
+	ratio, ratios, descs, _, err := parseUpstreamNewAPIMgmtGroupRatios(groupsReply.body, names)
 	if err != nil {
 		detail := strings.Join(codes, " ") + " ratio:" + err.Error()
 		if groupErr != "" {
@@ -526,7 +642,9 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamGroupRate(
 	// 与 Sub2API 契约同形：billing_scope=token、无高峰倍率，resolved/effective
 	// 都等于分组 ratio。这样账户表的「上游声明倍率」与监控页的倍率列无需改前端
 	// 就能显示这个数，采样器也会按 effective_rate_multiplier 落进 last_rate。
+	// 令牌属于多个分组时取可用值的最大值（按最坏情况展示，避免低估成本）。
 	// ratio 以原始浮点写入，不四舍五入。
+	groupName := strings.Join(names, ",")
 	data := map[string]any{
 		"billing_scope":             "token",
 		"group_rate_multiplier":     ratio,
@@ -534,12 +652,14 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamGroupRate(
 		"effective_rate_multiplier": ratio,
 		"peak_rate_enabled":         false,
 		"ratio":                     ratio,
-		"group_name":                group,
+		"group_name":                groupName,
+		"group_names":               names,
+		"group_ratios":              ratios,
 		"source":                    upstreamNewAPIRateSourceValue,
 		"observed_at":               now.UTC().Format(time.RFC3339),
 	}
-	if desc != "" {
-		data["group_description"] = desc
+	if len(descs) > 0 {
+		data["group_description"] = descs[0]
 	}
 	return data, strings.Join(codes, " "), http.StatusOK, nil
 }

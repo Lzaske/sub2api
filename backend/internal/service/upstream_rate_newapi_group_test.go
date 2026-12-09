@@ -651,8 +651,144 @@ func TestUpstreamNewAPIRateRatioErrorHasNoTrailingSpace(t *testing.T) {
 	require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status)
 	require.Nil(t, snapshot.Data)
 	require.Equal(t,
-		`rate: group ratio unavailable (tokens=200 groups=200 ratio:new-api group "ghost" is not listed)`,
+		`rate: group ratio unavailable (tokens=200 matched=1 total=1 groups=200 ratio:new-api group "ghost" is not listed)`,
 		snapshot.LastError,
 		"groupErr 为空时错误串必须逐字一致，末尾不许多空格")
 	require.Equal(t, initialRate, *account.RateMultiplier)
+}
+
+// ⑯ 令牌的 group 是数组字面量字符串（实测合聚 API：
+// "group": "[\"GPT Pro Max\",\"GPT K12\",\"GPT-image-2\"]"）时，拆成多个名字逐个
+// 查表：取值取可用值的最大值（按最坏情况展示），group_name 用逗号连接，并把
+// group_names / group_ratios 一并写进快照，供页面与工具核对。
+func TestUpstreamNewAPIRateReadsArrayLiteralGroupNames(t *testing.T) {
+	initialRate := 0.08
+	account := upstreamRateTestAccount(initialRate)
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	svc, recorder := upstreamRateTestService(repo,
+		upstreamRateTestTokensResponse(1, upstreamRateTestTokenEntry(
+			upstreamRateTestAccountKey, `["GPT Pro Max","GPT K12"]`)),
+		upstreamRateTestGroupsResponse(`{"success":true,"data":{`+
+			`"GPT Pro Max":{"desc":"max","ratio":"0.11"},`+
+			`"GPT K12":{"desc":"k12","ratio":0.35}}}`),
+	)
+
+	snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
+	require.InDelta(t, 0.35, snapshot.Data["effective_rate_multiplier"], 1e-9,
+		"多分组取最大值，避免低估成本")
+	require.Equal(t, "GPT Pro Max,GPT K12", snapshot.Data["group_name"])
+	require.Equal(t, "max", snapshot.Data["group_description"], "描述取第一个非空")
+
+	names, ok := snapshot.Data["group_names"].([]string)
+	require.True(t, ok, "group_names 必须原样落成字符串数组")
+	require.Equal(t, []string{"GPT Pro Max", "GPT K12"}, names)
+
+	ratios, ok := snapshot.Data["group_ratios"].(map[string]float64)
+	require.True(t, ok, "group_ratios 必须落成 名字→比值")
+	require.InDelta(t, 0.11, ratios["GPT Pro Max"], 1e-9, "数字字符串 ratio 仍要接受")
+	require.InDelta(t, 0.35, ratios["GPT K12"], 1e-9)
+	require.Len(t, recorder.requests, 2, "令牌命中即停，不再请求 /api/user/self")
+	require.Equal(t, initialRate, *account.RateMultiplier)
+}
+
+// ⑰ 多分组里只有一部分能在 groups 表里查到：不报错，取查到的那个比值，缺失的
+// 名字只是不写进 group_ratios。
+func TestUpstreamNewAPIRatePartiallyResolvedGroupNames(t *testing.T) {
+	initialRate := 0.08
+	account := upstreamRateTestAccount(initialRate)
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	svc, _ := upstreamRateTestService(repo,
+		upstreamRateTestTokensResponse(1, upstreamRateTestTokenEntry(
+			upstreamRateTestAccountKey, `["GPT Pro Max","GPT K12"]`)),
+		upstreamRateTestGroupsResponse(`{"success":true,"data":{"GPT K12":{"ratio":0.35}}}`),
+	)
+
+	snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
+	require.InDelta(t, 0.35, snapshot.Data["effective_rate_multiplier"], 1e-9)
+	require.Equal(t, "GPT Pro Max,GPT K12", snapshot.Data["group_name"])
+
+	ratios, ok := snapshot.Data["group_ratios"].(map[string]float64)
+	require.True(t, ok)
+	require.Len(t, ratios, 1, "查不到的名字不进 group_ratios")
+	require.InDelta(t, 0.35, ratios["GPT K12"], 1e-9)
+}
+
+// ⑱ 多分组全部查不到：报错，且错误串逐个列出缺失的名字。
+func TestUpstreamNewAPIRateAllGroupNamesMissing(t *testing.T) {
+	initialRate := 0.08
+	account := upstreamRateTestAccount(initialRate)
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	svc, _ := upstreamRateTestService(repo,
+		upstreamRateTestTokensResponse(1, upstreamRateTestTokenEntry(
+			upstreamRateTestAccountKey, `["GPT Pro Max","GPT K12"]`)),
+		upstreamRateTestGroupsResponse(`{"success":true,"data":{"other":{"ratio":1}}}`),
+	)
+
+	snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status)
+	require.Nil(t, snapshot.Data)
+	require.Contains(t, snapshot.LastError, `GPT Pro Max`, "缺失的名字必须出现在错误串里")
+	require.Contains(t, snapshot.LastError, `GPT K12`, "缺失的名字必须出现在错误串里")
+	require.Contains(t, snapshot.LastError, "not listed or carry no usable ratio")
+	require.Equal(t, initialRate, *account.RateMultiplier)
+}
+
+// ⑲ 单分组（老行为）不变：group_name 就是那一个名字，group_names 只有一个元素。
+func TestUpstreamNewAPIRateSingleGroupNameUnchanged(t *testing.T) {
+	initialRate := 0.08
+	account := upstreamRateTestAccount(initialRate)
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	svc, recorder := upstreamRateTestService(repo,
+		upstreamRateTestTokensResponse(1,
+			upstreamRateTestTokenEntry(upstreamRateTestAccountKey, "vip")),
+		upstreamRateTestGroupsResponse(`{"success":true,"data":{"vip":{"desc":"vip","ratio":0.39}}}`),
+	)
+
+	snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
+	require.Equal(t, "vip", snapshot.Data["group_name"])
+	require.InDelta(t, 0.39, snapshot.Data["effective_rate_multiplier"], 1e-9)
+
+	names, ok := snapshot.Data["group_names"].([]string)
+	require.True(t, ok)
+	require.Equal(t, []string{"vip"}, names, "单名也统一写 group_names")
+	require.Len(t, recorder.requests, 2)
+}
+
+// ⑳ 坏数组字面量（"[bad json"）退回整串当单名，不 panic；groups 表里恰好有这个
+// 字面量名字时照常取到倍率。
+func TestUpstreamNewAPIRateMalformedArrayGroupFallsBack(t *testing.T) {
+	initialRate := 0.08
+	account := upstreamRateTestAccount(initialRate)
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	svc, _ := upstreamRateTestService(repo,
+		upstreamRateTestTokensResponse(1,
+			upstreamRateTestTokenEntry(upstreamRateTestAccountKey, `[bad json`)),
+		upstreamRateTestGroupsResponse(`{"success":true,"data":{"[bad json":{"ratio":0.3}}}`),
+	)
+
+	snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
+	require.Equal(t, `[bad json`, snapshot.Data["group_name"], "坏数组字面量按整串单名处理")
+	require.InDelta(t, 0.3, snapshot.Data["effective_rate_multiplier"], 1e-9)
+}
+
+// ㉑ group 字段的拆分口径：空串→nil、单名原样、数组逐个 trim 并丢空串、
+// 坏数组退回整串、空数组→nil。
+func TestParseUpstreamNewAPIGroupNames(t *testing.T) {
+	require.Nil(t, parseUpstreamNewAPIGroupNames(""))
+	require.Nil(t, parseUpstreamNewAPIGroupNames("   "))
+	require.Equal(t, []string{"vip"}, parseUpstreamNewAPIGroupNames("  vip  "))
+	require.Equal(t, []string{"a", "b"}, parseUpstreamNewAPIGroupNames(`["a", " b ", ""]`))
+	require.Equal(t, []string{"a"}, parseUpstreamNewAPIGroupNames(`["a"]`))
+	require.Equal(t, []string{`[bad json`}, parseUpstreamNewAPIGroupNames(`[bad json`))
+	require.Nil(t, parseUpstreamNewAPIGroupNames(`[]`))
+	require.Nil(t, parseUpstreamNewAPIGroupNames(`["", "  "]`))
 }
