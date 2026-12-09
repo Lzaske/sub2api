@@ -209,6 +209,7 @@ func upstreamMonitorListQuery(orderClause string, searchID int64) string {
       'status', c.status,
       'upstream_kind', c.upstream_kind,
       'balance_text', c.balance_text,
+      'wallet_balance_text', c.wallet_balance_text,
       'unlimited_text', c.unlimited_text,
       'unit', c.unit,
       'balance_status', c.balance_status,
@@ -344,24 +345,25 @@ func scanUpstreamMonitorAccountGrouped(row scannable) (service.UpstreamMonitorAc
 // 与列表主查询的 shaped CTE 保持同一套文本口径，再由 toService 用与代表行相同
 // 的解析函数还原成强类型，保证明细与顶部行读数一致。
 type upstreamMonitorChannelRow struct {
-	AccountID     int64  `json:"account_id"`
-	Name          string `json:"name"`
-	Platform      string `json:"platform"`
-	Type          string `json:"type"`
-	Status        string `json:"status"`
-	UpstreamKind  string `json:"upstream_kind"`
-	BalanceText   string `json:"balance_text"`
-	UnlimitedText string `json:"unlimited_text"`
-	Unit          string `json:"unit"`
-	BalanceStatus string `json:"balance_status"`
-	BalanceReadAt string `json:"balance_received_at"`
-	BalanceError  string `json:"balance_error"`
-	RateText      string `json:"rate_text"`
-	RateStatus    string `json:"rate_status"`
-	RateReadAt    string `json:"rate_received_at"`
-	RateError     string `json:"rate_error"`
-	LastSampledAt string `json:"last_sampled_at"`
-	AlertEnabled  bool   `json:"alert_enabled"`
+	AccountID         int64  `json:"account_id"`
+	Name              string `json:"name"`
+	Platform          string `json:"platform"`
+	Type              string `json:"type"`
+	Status            string `json:"status"`
+	UpstreamKind      string `json:"upstream_kind"`
+	BalanceText       string `json:"balance_text"`
+	WalletBalanceText string `json:"wallet_balance_text"`
+	UnlimitedText     string `json:"unlimited_text"`
+	Unit              string `json:"unit"`
+	BalanceStatus     string `json:"balance_status"`
+	BalanceReadAt     string `json:"balance_received_at"`
+	BalanceError      string `json:"balance_error"`
+	RateText          string `json:"rate_text"`
+	RateStatus        string `json:"rate_status"`
+	RateReadAt        string `json:"rate_received_at"`
+	RateError         string `json:"rate_error"`
+	LastSampledAt     string `json:"last_sampled_at"`
+	AlertEnabled      bool   `json:"alert_enabled"`
 }
 
 func (r upstreamMonitorChannelRow) toService() service.UpstreamMonitorChannel {
@@ -382,6 +384,10 @@ func (r upstreamMonitorChannelRow) toService() service.UpstreamMonitorChannel {
 	}
 	if value, ok := service.ParseUpstreamMonitorNumber(r.BalanceText); ok {
 		channel.Balance = &value
+	}
+	// 钱包余额单独解析：无限额度渠道的 balance 读不到，页面回退到这里。
+	if value, ok := service.ParseUpstreamMonitorNumber(r.WalletBalanceText); ok {
+		channel.WalletBalance = &value
 	}
 	if value, ok := service.ParseUpstreamMonitorNumber(r.RateText); ok {
 		channel.Rate = &value

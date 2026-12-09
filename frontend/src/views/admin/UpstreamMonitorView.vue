@@ -1051,6 +1051,7 @@ import {
   type UpstreamUsageWindow,
 } from '@/api/admin/upstreamMonitor'
 import { CONCRETE_PLATFORM_OPTIONS } from '@/constants/platforms'
+import { resolveChannelBalance } from './upstreamMonitorChannelBalance'
 
 const { t } = useI18n()
 
@@ -1089,12 +1090,21 @@ function toggleRowExpanded(row: UpstreamMonitorAccount): void {
   else expandedKeys.value.push(row.account_id)
 }
 
-// 逐渠道余额：读不到且是无限额度 → 「无限额度」；读不到且非无限 → 「—」。
+// 逐渠道余额：Key 余额 → 账户余额（站点级）→ 「无限额度」→ 「—」。
+// 站点行早就会回退到 wallet_balance；渠道行补齐同一口径，否则同一站点下
+// 「代表渠道有金额、其它渠道只显示无限额度」（远桥云 122/123/125 就是这个现象）。
 function channelBalanceLabel(channel: UpstreamMonitorChannel): string {
-  if (channel.balance === null || channel.balance === undefined) {
-    return channel.unlimited ? t('admin.upstreamMonitor.wallet.unlimited') : '—'
+  const view = resolveChannelBalance(channel)
+  switch (view.source) {
+    case 'key':
+      return formatMoney(view.amount as number, channel.unit)
+    case 'account_wallet':
+      return `${formatMoney(view.amount as number, channel.unit)} · ${t('admin.upstreamMonitor.wallet.accountWallet')}`
+    case 'unlimited':
+      return t('admin.upstreamMonitor.wallet.unlimited')
+    default:
+      return '—'
   }
-  return formatMoney(channel.balance, channel.unit)
 }
 
 // 逐渠道倍率：null → 「—」（title 上给脱敏后的 rate_error）。

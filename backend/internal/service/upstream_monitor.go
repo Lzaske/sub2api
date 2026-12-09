@@ -132,13 +132,17 @@ type UpstreamMonitorAccount struct {
 // 刻意不带 unit_assumed（逐渠道展示没有意义）与 rate_synced（那是「本行同步
 // 口径」用的，放进明细会让人误以为是另一个倍率）。
 type UpstreamMonitorChannel struct {
-	AccountID     int64      `json:"account_id"`
-	Name          string     `json:"name"`
-	Platform      string     `json:"platform"`
-	Type          string     `json:"type"`
-	Status        string     `json:"status"`
-	UpstreamKind  string     `json:"upstream_kind,omitempty"`
-	Balance       *float64   `json:"balance"`
+	AccountID    int64    `json:"account_id"`
+	Name         string   `json:"name"`
+	Platform     string   `json:"platform"`
+	Type         string   `json:"type"`
+	Status       string   `json:"status"`
+	UpstreamKind string   `json:"upstream_kind,omitempty"`
+	Balance      *float64 `json:"balance"`
+	// WalletBalance 是这个渠道背后的账户钱包余额（new-api 的 wallet_balance）。
+	// 无限额度套餐的 Key 自身读不到 balance，但钱包里还有钱；页面据此回退，
+	// 免得同一站点下只有代表渠道有金额、其它渠道显示「无限额度」。
+	WalletBalance *float64   `json:"wallet_balance,omitempty"`
 	Unlimited     bool       `json:"unlimited"`
 	Unit          string     `json:"unit"`
 	BalanceStatus string     `json:"balance_status"`

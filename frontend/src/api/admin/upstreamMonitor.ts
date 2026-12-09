@@ -59,6 +59,8 @@ export interface UpstreamMonitorChannel {
   status: string
   upstream_kind?: UpstreamSiteKind | string
   balance: number | null
+  // 这个渠道背后的账户钱包余额。无限额度渠道的 balance 读不到，页面回退到这里。
+  wallet_balance?: number | null
   unlimited: boolean
   unit: string
   balance_status: UpstreamBalanceStatus

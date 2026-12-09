@@ -92,6 +92,9 @@ func TestUpstreamMonitorListQueryReportsGroupChannels(t *testing.T) {
 		"ORDER BY c.id) AS channels",
 		"to_jsonb(d.channels)::text",
 		"LEFT JOIN detailed d ON d.group_key = v.group_key",
+		// 逐渠道明细必须带钱包余额：无限额度渠道的 balance 读不到，页面靠
+		// wallet_balance 回退，否则同一站点下只有代表渠道显示金额。
+		"'wallet_balance_text', c.wallet_balance_text",
 	} {
 		if !strings.Contains(list, want) {
 			t.Fatalf("list query missing %q", want)
@@ -118,22 +121,23 @@ func TestUpstreamMonitorListQueryReportsGroupChannels(t *testing.T) {
 // 数字与时间走与代表行相同的解析函数，缺值一律 nil / 零值，绝不写 0。
 func TestUpstreamMonitorChannelRowToService(t *testing.T) {
 	row := upstreamMonitorChannelRow{
-		AccountID:     103,
-		Name:          "zzone-GPTPRO",
-		Platform:      "openai",
-		Type:          "apikey",
-		Status:        "active",
-		UpstreamKind:  "newapi",
-		BalanceText:   "7.9514",
-		UnlimitedText: "false",
-		Unit:          "USD",
-		BalanceStatus: "ok",
-		BalanceReadAt: "2026-12-09T09:34:54Z",
-		RateText:      "0.11",
-		RateStatus:    "ok",
-		RateReadAt:    "2026-12-09T09:34:54Z",
-		LastSampledAt: "2026-12-09T09:34:54Z",
-		AlertEnabled:  true,
+		AccountID:         103,
+		Name:              "zzone-GPTPRO",
+		Platform:          "openai",
+		Type:              "apikey",
+		Status:            "active",
+		UpstreamKind:      "newapi",
+		BalanceText:       "7.9514",
+		WalletBalanceText: "11.045114",
+		UnlimitedText:     "false",
+		Unit:              "USD",
+		BalanceStatus:     "ok",
+		BalanceReadAt:     "2026-12-09T09:34:54Z",
+		RateText:          "0.11",
+		RateStatus:        "ok",
+		RateReadAt:        "2026-12-09T09:34:54Z",
+		LastSampledAt:     "2026-12-09T09:34:54Z",
+		AlertEnabled:      true,
 	}
 	channel := row.toService()
 	if channel.AccountID != 103 || channel.Name != "zzone-GPTPRO" || channel.Platform != "openai" {
@@ -141,6 +145,9 @@ func TestUpstreamMonitorChannelRowToService(t *testing.T) {
 	}
 	if channel.Balance == nil || *channel.Balance != 7.9514 {
 		t.Fatalf("balance was not parsed: %+v", channel.Balance)
+	}
+	if channel.WalletBalance == nil || *channel.WalletBalance != 11.045114 {
+		t.Fatalf("wallet balance was not parsed: %+v", channel.WalletBalance)
 	}
 	if channel.Rate == nil || *channel.Rate != 0.11 {
 		t.Fatalf("rate was not parsed: %+v", channel.Rate)
@@ -163,6 +170,9 @@ func TestUpstreamMonitorChannelRowToService(t *testing.T) {
 	}
 	if blank.Balance != nil {
 		t.Fatalf("a missing balance must stay nil, got %v", *blank.Balance)
+	}
+	if blank.WalletBalance != nil {
+		t.Fatalf("a missing wallet balance must stay nil, got %v", *blank.WalletBalance)
 	}
 	if blank.BalanceReadAt != nil || blank.RateReadAt != nil || blank.LastSampledAt != nil {
 		t.Fatal("missing timestamps must stay nil")
