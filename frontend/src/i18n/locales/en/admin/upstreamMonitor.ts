@@ -115,6 +115,17 @@ export default {
       emptyTitle: 'No matching upstream accounts',
       emptyHint: 'Enable upstream balance probing for API-key accounts in Accounts first',
     },
+    channels: {
+      title: '{count} channels on this site',
+      toggle: 'Expand or collapse the channels of "{name}"',
+      channel: 'Channel',
+      platform: 'Platform',
+      balance: 'Balance',
+      rate: 'Upstream rate',
+      status: 'Status',
+      sampled: 'Last sample',
+      readFailed: 'Read failed',
+    },
     alertKind: {
       balanceLow: 'Low balance',
       balanceDepleted: 'Depleted',

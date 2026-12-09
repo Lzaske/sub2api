@@ -330,9 +330,28 @@
       </div>
 
       <section class="card overflow-hidden">
-        <DataTable :columns="columns" :data="rows" :loading="busy" row-key="account_id" :actions-count="3">
+        <DataTable
+          :columns="columns"
+          :data="rows"
+          :loading="busy"
+          row-key="account_id"
+          :actions-count="3"
+          :expanded-keys="expandedKeys"
+        >
           <template #cell-account="{ row }">
             <div class="flex min-w-0 flex-wrap items-center gap-1.5 font-medium text-gray-900 dark:text-white">
+              <button
+                v-if="canExpandRow(row)"
+                type="button"
+                class="shrink-0 rounded p-0.5 text-gray-400 hover:bg-gray-100 hover:text-gray-600 dark:hover:bg-dark-700 dark:hover:text-dark-200"
+                :aria-expanded="isRowExpanded(row)"
+                :aria-label="t('admin.upstreamMonitor.channels.toggle', { name: row.name })"
+                :title="t('admin.upstreamMonitor.channels.toggle', { name: row.name })"
+                data-testid="channel-expand-toggle"
+                @click.stop="toggleRowExpanded(row)"
+              >
+                <Icon :name="isRowExpanded(row) ? 'chevronDown' : 'chevronRight'" size="xs" />
+              </button>
               <span class="min-w-0 truncate">{{ row.name }}</span>
               <span v-if="row.upstream_kind" :class="['shrink-0', kindBadgeClass(row.upstream_kind)]">
                 {{ kindLabel(row.upstream_kind) }}
@@ -541,6 +560,98 @@
               <p class="text-sm text-gray-500 dark:text-dark-400">
                 {{ t('admin.upstreamMonitor.table.emptyHint') }}
               </p>
+            </div>
+          </template>
+
+          <!-- 合并行展开区：逐条列出该站点下的渠道，各自的余额与上游倍率。
+               数据已在列表响应里，展开不触发任何请求，也不影响排序/筛选/合计。 -->
+          <template #row-detail="{ row }">
+            <div class="space-y-2" data-testid="channel-detail">
+              <p class="text-xs font-medium uppercase tracking-wider text-gray-500 dark:text-dark-400">
+                {{ t('admin.upstreamMonitor.channels.title', { count: row.channels?.length ?? 0 }) }}
+              </p>
+
+              <!-- 桌面端：子表格 -->
+              <div class="hidden md:block">
+                <table class="w-full text-sm">
+                  <thead>
+                    <tr class="border-b border-gray-200 text-left text-xs font-medium uppercase tracking-wider text-gray-500 dark:border-dark-700 dark:text-dark-400">
+                      <th scope="col" class="py-1.5 pr-3">{{ t('admin.upstreamMonitor.channels.channel') }}</th>
+                      <th scope="col" class="py-1.5 pr-3">{{ t('admin.upstreamMonitor.channels.platform') }}</th>
+                      <th scope="col" class="py-1.5 pr-3">{{ t('admin.upstreamMonitor.channels.balance') }}</th>
+                      <th scope="col" class="py-1.5 pr-3">{{ t('admin.upstreamMonitor.channels.rate') }}</th>
+                      <th scope="col" class="py-1.5 pr-3">{{ t('admin.upstreamMonitor.channels.status') }}</th>
+                      <th scope="col" class="py-1.5">{{ t('admin.upstreamMonitor.channels.sampled') }}</th>
+                    </tr>
+                  </thead>
+                  <tbody class="divide-y divide-gray-100 dark:divide-dark-700">
+                    <tr v-for="channel in row.channels ?? []" :key="channel.account_id">
+                      <td class="py-1.5 pr-3">
+                        <span class="font-medium text-gray-900 dark:text-gray-100">{{ channel.name }}</span>
+                        <span class="ml-1.5 text-xs tabular-nums text-gray-500 dark:text-dark-400">#{{ channel.account_id }}</span>
+                      </td>
+                      <td class="py-1.5 pr-3 text-gray-600 dark:text-dark-300">
+                        {{ channel.platform }}
+                        <span class="text-xs text-gray-400 dark:text-dark-500">· {{ channel.type }}</span>
+                      </td>
+                      <td class="py-1.5 pr-3 tabular-nums">
+                        <span :class="channel.balance_status === 'failed' || channel.balance_status === 'stale' ? 'text-gray-500 dark:text-dark-400' : 'text-gray-900 dark:text-gray-100'">
+                          {{ channelBalanceLabel(channel) }}
+                        </span>
+                        <span v-if="channel.balance_error" class="ml-1.5 text-xs text-amber-600 dark:text-amber-400" :title="channel.balance_error">
+                          {{ t('admin.upstreamMonitor.channels.readFailed') }}
+                        </span>
+                      </td>
+                      <td class="py-1.5 pr-3 tabular-nums">
+                        <span
+                          :class="channel.rate === null ? 'text-gray-400 dark:text-dark-500' : 'text-gray-900 dark:text-gray-100'"
+                          :title="channel.rate_error || undefined"
+                        >
+                          {{ channelRateLabel(channel) }}
+                        </span>
+                      </td>
+                      <td class="py-1.5 pr-3">
+                        <span :class="statusBadgeClass(channel.balance_status)">{{ statusLabel(channel.balance_status) }}</span>
+                      </td>
+                      <td class="py-1.5 tabular-nums text-gray-600 dark:text-dark-300">
+                        {{ channel.last_sampled_at ? new Date(channel.last_sampled_at).toLocaleString() : t('admin.upstreamMonitor.table.notSampled') }}
+                      </td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+
+              <!-- 移动端：两行卡片式，不横向滚动 -->
+              <div class="space-y-2 md:hidden">
+                <div
+                  v-for="channel in row.channels ?? []"
+                  :key="channel.account_id"
+                  class="rounded border border-gray-200 p-2.5 dark:border-dark-700"
+                >
+                  <p class="flex min-w-0 flex-wrap items-baseline gap-1.5">
+                    <span class="min-w-0 truncate font-medium text-gray-900 dark:text-gray-100">{{ channel.name }}</span>
+                    <span class="text-xs tabular-nums text-gray-500 dark:text-dark-400">#{{ channel.account_id }}</span>
+                    <span class="text-xs text-gray-400 dark:text-dark-500">· {{ channel.platform }} · {{ channel.type }}</span>
+                  </p>
+                  <p class="mt-1 flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-xs tabular-nums">
+                    <span class="text-gray-500 dark:text-dark-400">
+                      {{ t('admin.upstreamMonitor.channels.balance') }}
+                      <span class="text-gray-900 dark:text-gray-100">{{ channelBalanceLabel(channel) }}</span>
+                    </span>
+                    <span class="text-gray-500 dark:text-dark-400">
+                      {{ t('admin.upstreamMonitor.channels.rate') }}
+                      <span
+                        :class="channel.rate === null ? 'text-gray-400 dark:text-dark-500' : 'text-gray-900 dark:text-gray-100'"
+                        :title="channel.rate_error || undefined"
+                      >{{ channelRateLabel(channel) }}</span>
+                    </span>
+                    <span :class="statusBadgeClass(channel.balance_status)">{{ statusLabel(channel.balance_status) }}</span>
+                    <span class="text-gray-500 dark:text-dark-400">
+                      {{ channel.last_sampled_at ? new Date(channel.last_sampled_at).toLocaleString() : t('admin.upstreamMonitor.table.notSampled') }}
+                    </span>
+                  </p>
+                </div>
+              </div>
             </div>
           </template>
         </DataTable>
@@ -922,6 +1033,7 @@ import {
   type UpstreamAlert,
   type UpstreamAlertRule,
   type UpstreamMonitorAccount,
+  type UpstreamMonitorChannel,
   type UpstreamMonitorOverview,
   type UpstreamMonitorPoint,
   type UpstreamRateChange,
@@ -947,6 +1059,40 @@ const sampling = ref(false)
 const exporting = ref(false)
 const error = ref('')
 const probingID = ref<number | null>(null)
+
+// 合并行的展开状态：默认全部收起；只在本次会话里记忆（不写 localStorage）。
+// 展开/收起纯前端状态，数据已在列表响应里，不会触发任何请求。
+const expandedKeys = ref<number[]>([])
+
+// 只有真正的合并行才给箭头：site_channels > 1 且后端确实下发了明细。
+// channels 缺失或为空说明后端筛选把渠道滤掉了，此时不给箭头、也不显示空表格。
+function canExpandRow(row: UpstreamMonitorAccount): boolean {
+  return (row.site_channels ?? 1) > 1 && (row.channels?.length ?? 0) > 0
+}
+
+function isRowExpanded(row: UpstreamMonitorAccount): boolean {
+  return expandedKeys.value.includes(row.account_id)
+}
+
+function toggleRowExpanded(row: UpstreamMonitorAccount): void {
+  const index = expandedKeys.value.indexOf(row.account_id)
+  if (index >= 0) expandedKeys.value.splice(index, 1)
+  else expandedKeys.value.push(row.account_id)
+}
+
+// 逐渠道余额：读不到且是无限额度 → 「无限额度」；读不到且非无限 → 「—」。
+function channelBalanceLabel(channel: UpstreamMonitorChannel): string {
+  if (channel.balance === null || channel.balance === undefined) {
+    return channel.unlimited ? t('admin.upstreamMonitor.wallet.unlimited') : '—'
+  }
+  return formatMoney(channel.balance, channel.unit)
+}
+
+// 逐渠道倍率：null → 「—」（title 上给脱敏后的 rate_error）。
+function channelRateLabel(channel: UpstreamMonitorChannel): string {
+  if (channel.rate === null || channel.rate === undefined) return '—'
+  return `× ${channel.rate.toFixed(4)}`
+}
 
 const trend = ref<UpstreamTrendPoint[]>([])
 const trendDays = ref(7)

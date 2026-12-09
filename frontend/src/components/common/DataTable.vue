@@ -85,6 +85,13 @@
           <div v-if="hasActionsColumn" class="border-t border-gray-200 pt-3 dark:border-dark-700">
             <slot name="cell-actions" :row="row" :value="row['actions']" :expanded="actionsExpanded"></slot>
           </div>
+          <!-- 展开区（移动端卡片内）：仅当该行主键已展开时渲染。 -->
+          <div
+            v-if="hasRowDetailSlot && isRowExpanded(row, index)"
+            class="border-t border-gray-200 pt-3 dark:border-dark-700"
+          >
+            <slot name="row-detail" :row="row"></slot>
+          </div>
         </div>
       </div>
     </template>
@@ -207,9 +214,8 @@
                 :style="{ height: virtualPaddingTop + 'px', padding: 0, border: 'none' }">
             </td>
           </tr>
+          <template v-for="item in renderRows" :key="resolveRowKey(item.row, item.index)">
           <tr
-            v-for="item in renderRows"
-            :key="resolveRowKey(item.row, item.index)"
             :data-row-id="resolveRowKey(item.row, item.index)"
             :data-index="item.index"
             :ref="item.measure ? measureElement : undefined"
@@ -251,6 +257,17 @@
               </slot>
             </td>
           </tr>
+          <!-- 展开行：仅当该行主键在 expandedKeys 里时才渲染，其它页面行为不变。 -->
+          <tr
+            v-if="hasRowDetailSlot && isRowExpanded(item.row, item.index)"
+            class="bg-gray-50/60 dark:bg-dark-800/50"
+            :data-row-detail-id="resolveRowKey(item.row, item.index)"
+          >
+            <td :colspan="tableColumnCount" class="px-4 py-3">
+              <slot name="row-detail" :row="item.row"></slot>
+            </td>
+          </tr>
+          </template>
           <tr v-if="virtualPaddingBottom > 0" aria-hidden="true">
             <td :colspan="tableColumnCount"
                 :style="{ height: virtualPaddingBottom + 'px', padding: 0, border: 'none' }">
@@ -263,7 +280,7 @@
 </template>
 
 <script setup lang="ts">
-import { computed, ref, onMounted, onUnmounted, watch, nextTick } from 'vue'
+import { computed, ref, onMounted, onUnmounted, watch, nextTick, useSlots } from 'vue'
 import { useVirtualizer, observeElementRect as observeElementRectDefault } from '@tanstack/vue-virtual'
 import { useI18n } from 'vue-i18n'
 import type { Column } from './types'
@@ -471,6 +488,11 @@ interface Props {
   selectedKeys?: Array<string | number>
   /** Accessible label for a row selection checkbox. */
   selectionLabel?: string | ((row: any) => string)
+  /**
+   * Row keys whose `row-detail` slot content is shown under the row.
+   * Purely presentational: expanding never refetches or reorders anything.
+   */
+  expandedKeys?: Array<string | number>
 }
 
 const props = withDefaults(defineProps<Props>(), {
@@ -481,8 +503,17 @@ const props = withDefaults(defineProps<Props>(), {
   defaultSortOrder: 'asc',
   serverSideSort: false,
   selectable: false,
-  selectedKeys: () => []
+  selectedKeys: () => [],
+  expandedKeys: () => []
 })
+
+const slots = useSlots()
+
+// 只有页面真的传了 row-detail 插槽才渲染展开行，其它页面行为完全不变。
+const hasRowDetailSlot = computed(() => Boolean(slots['row-detail']))
+const expandedKeySet = computed(() => new Set(props.expandedKeys ?? []))
+const isRowExpanded = (row: any, index: number) =>
+  expandedKeySet.value.has(resolveRowKey(row, index))
 
 const sortKey = ref<string>('')
 const sortOrder = ref<'asc' | 'desc'>('asc')

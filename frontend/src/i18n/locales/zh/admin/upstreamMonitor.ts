@@ -115,6 +115,17 @@ export default {
       emptyTitle: '没有匹配的上游账号',
       emptyHint: '先在账号管理里为 API Key 账号开启上游余额探测',
     },
+    channels: {
+      title: '该站点下的 {count} 条渠道',
+      toggle: '展开或收起「{name}」的渠道明细',
+      channel: '渠道',
+      platform: '平台',
+      balance: '余额',
+      rate: '上游倍率',
+      status: '状态',
+      sampled: '最近采样',
+      readFailed: '读取失败',
+    },
     alertKind: {
       balanceLow: '余额偏低',
       balanceDepleted: '余额归零',

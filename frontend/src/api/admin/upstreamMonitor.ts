@@ -34,6 +34,9 @@ export interface UpstreamMonitorAccount {
   site?: string
   site_channels?: number
   platforms?: string[]
+  // Channels 是合并行展开后逐条渠道的明细（后端只在 site_channels > 1 时下发）。
+  // 与 site_channels 同源同筛选，因此条数与箭头上的数字一致。
+  channels?: UpstreamMonitorChannel[]
   rate: number | null
   rate_status?: string
   rate_synced?: number | null
@@ -44,6 +47,29 @@ export interface UpstreamMonitorAccount {
   alert_threshold?: number | null
   alert_enabled?: boolean
   usage?: UpstreamUsageSummary | null
+}
+
+// UpstreamMonitorChannel 是合并行里的一条渠道明细：它自己的余额、自己的上游倍率、
+// 自己的最近采样时间。顶层合并行只显示代表渠道的快照（不取平均、不相加）。
+export interface UpstreamMonitorChannel {
+  account_id: number
+  name: string
+  platform: string
+  type: string
+  status: string
+  upstream_kind?: UpstreamSiteKind | string
+  balance: number | null
+  unlimited: boolean
+  unit: string
+  balance_status: UpstreamBalanceStatus
+  balance_read_at: string | null
+  balance_error?: string
+  rate: number | null
+  rate_status?: string
+  rate_read_at: string | null
+  rate_error?: string
+  last_sampled_at?: string | null
+  alert_enabled?: boolean
 }
 
 export interface UpstreamUsageWindow {
