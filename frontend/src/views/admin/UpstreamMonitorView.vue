@@ -351,6 +351,26 @@
             <p v-if="row.notes" class="truncate text-xs tabular-nums text-gray-500 dark:text-dark-400">
               #{{ row.account_id }} · {{ row.platform }} · {{ row.type }}
             </p>
+            <p
+              v-if="row.site && (row.site_channels ?? 1) > 1"
+              class="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-gray-500 dark:text-dark-400"
+            >
+              <span class="min-w-0 truncate">{{ row.site }}</span>
+              <span
+                class="badge badge-gray shrink-0"
+                :title="t('admin.upstreamMonitor.table.siteChannelsHint')"
+              >
+                {{ t('admin.upstreamMonitor.table.siteChannels', { count: row.site_channels ?? 1 }) }}
+              </span>
+            </p>
+            <p
+              v-if="(row.platforms?.length ?? 0) > 1"
+              class="flex min-w-0 flex-wrap items-center gap-1.5 text-xs text-gray-500 dark:text-dark-400"
+            >
+              <span class="badge badge-gray shrink-0">
+                {{ (row.platforms ?? []).join(' + ') }}
+              </span>
+            </p>
           </template>
 
           <template #cell-balance="{ row }">
@@ -395,12 +415,12 @@
                   <span
                     class="font-medium tabular-nums"
                     :class="row.balance_status === 'failed' || row.balance_status === 'stale' ? 'text-gray-500 dark:text-dark-400' : 'text-gray-900 dark:text-white'"
-                  >—</span>
+                  >{{ row.unlimited ? unlimitedBalanceLabel(row) : '—' }}</span>
                 </div>
-                <p v-if="row.unlimited" class="text-xs tabular-nums text-gray-500 dark:text-dark-400">
+                <p v-if="row.unlimited && row.usage?.used == null" class="text-xs tabular-nums text-gray-500 dark:text-dark-400">
                   {{ t('admin.upstreamMonitor.wallet.keyUnlimited') }}
                 </p>
-                <p v-if="row.wallet_status === 'forbidden'" class="text-xs text-amber-600 dark:text-amber-400">
+                <p v-if="row.wallet_status === 'forbidden' && !row.unlimited" class="text-xs text-amber-600 dark:text-amber-400">
                   {{ t('admin.upstreamMonitor.wallet.unauthorized') }}
                 </p>
               </div>
@@ -412,10 +432,10 @@
                     class="font-medium tabular-nums"
                     :class="row.balance_status === 'failed' || row.balance_status === 'stale' ? 'text-gray-500 dark:text-dark-400' : 'text-gray-900 dark:text-white'"
                   >
-                    {{ row.balance === null ? '—' : formatMoney(row.balance, row.unit) }}
+                    {{ row.balance === null ? (row.unlimited ? unlimitedBalanceLabel(row) : '—') : formatMoney(row.balance, row.unit) }}
                   </p>
                 </div>
-                <p v-if="row.unlimited" class="text-xs tabular-nums text-gray-500 dark:text-dark-400">
+                <p v-if="row.unlimited && row.usage?.used == null" class="text-xs tabular-nums text-gray-500 dark:text-dark-400">
                   {{ t('admin.upstreamMonitor.wallet.keyUnlimited') }}
                 </p>
                 <p
@@ -633,7 +653,7 @@
                 {{ formatMoney(selected.wallet_balance, selected.unit) }}
               </template>
               <template v-else>
-                {{ selected.balance === null ? '—' : formatMoney(selected.balance, selected.unit) }}
+                {{ selected.balance === null ? (selected.unlimited ? unlimitedBalanceLabel(selected) : '—') : formatMoney(selected.balance, selected.unit) }}
               </template>
             </p>
             <p v-if="selected.unlimited" class="mt-1 text-xs tabular-nums text-gray-500 dark:text-dark-400">
@@ -967,6 +987,7 @@ const detailRateChanges = ref<UpstreamRateChange[]>([])
 const statusItems = computed(() => [
   { label: t('admin.upstreamMonitor.filters.allStatuses'), value: 'all' },
   { label: t('admin.upstreamMonitor.status.ok'), value: 'ok' },
+  { label: t('admin.upstreamMonitor.status.unlimited'), value: 'unlimited' },
   { label: t('admin.upstreamMonitor.status.pending'), value: 'pending' },
   { label: t('admin.upstreamMonitor.status.stale'), value: 'stale' },
   { label: t('admin.upstreamMonitor.status.failed'), value: 'failed' },
@@ -1012,6 +1033,17 @@ const columns = computed<Column[]>(() => [
 ])
 
 const moneySymbols: Record<string, string> = { USD: '$', CNY: '¥', EUR: '€', GBP: '£' }
+// unlimitedBalanceLabel 渲染「无限额度」行的余额列：new-api 的无限套餐没有
+// 有限余额，只有已用金额，所以显示「无限额度 · 已用 $X」而不是破折号。
+function unlimitedBalanceLabel(row: UpstreamMonitorAccount): string {
+  const used = row.usage?.used
+  const unit = row.usage?.unit || row.unit || 'USD'
+  if (used != null && Number.isFinite(used)) {
+    return t('admin.upstreamMonitor.wallet.unlimitedUsed', { amount: formatMoney(used, unit) })
+  }
+  return t('admin.upstreamMonitor.wallet.unlimited')
+}
+
 function formatMoney(value: number, unit?: string): string {
   if (!Number.isFinite(value)) return '—'
   const normalized = String(unit || '').trim().toUpperCase()
@@ -1054,6 +1086,7 @@ function kindBadgeClass(kind?: string): string {
 function statusLabel(status: string): string {
   const labels: Record<string, string> = {
     ok: 'admin.upstreamMonitor.status.ok',
+    unlimited: 'admin.upstreamMonitor.status.unlimited',
     pending: 'admin.upstreamMonitor.status.pending',
     stale: 'admin.upstreamMonitor.status.stale',
     failed: 'admin.upstreamMonitor.status.failed',
@@ -1066,6 +1099,7 @@ function statusLabel(status: string): string {
 
 function statusBadgeClass(status: string): string {
   if (status === 'ok') return 'badge badge-success'
+  if (status === 'unlimited') return 'badge badge-gray'
   if (status === 'pending') return 'badge badge-primary'
   if (status === 'failed') return 'badge badge-danger'
   if (status === 'stale') return 'badge badge-warning'

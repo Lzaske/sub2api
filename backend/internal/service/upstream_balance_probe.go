@@ -104,11 +104,17 @@ type upstreamUsageBalanceRateLimit struct {
 // upstreamBalanceReply 是一次 /v1/usage 请求的结果。failure 记录传输层或
 // 前置校验的失败原因，非 2xx 状态由 upstreamBalanceSnapshotFromResult 按
 // 状态码归类。
+//
+// kind 与 data 只由 new-api 兜底路径填写：kind 是识别出的站点类型
+// （sub2api / newapi / openai_compatible），data 是已经解析好的余额键。
+// 两者都为空时，快照仍按原逻辑解析 body，既有路径行为不变。
 type upstreamBalanceReply struct {
 	body       []byte
 	status     int
 	failure    string
 	retryAfter time.Duration
+	kind       string
+	data       map[string]any
 }
 
 // upstreamBalanceProbeFollowRate 报告倍率请求之后是否还应该请求余额：
@@ -222,6 +228,11 @@ func (s *UpstreamBillingProbeService) fetchBalance(ctx context.Context, account 
 	}
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
 		result.failure = "unsupported"
+		// new-api 系上游没有 /v1/usage；交给兜底路径读取它自己的余额端点。
+		// 兜底全部不可用时仍按 unsupported 处理，保持升级前的行为。
+		if fallback, fallbackErr := s.fallbackBalanceNewAPI(ctx, account, normalizedBaseURL, proxyURL, now, result); fallbackErr == nil && fallback.kind != "" {
+			return fallback, nil
+		}
 		return result, errBalanceUnsupported
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
@@ -229,6 +240,15 @@ func (s *UpstreamBillingProbeService) fetchBalance(ctx context.Context, account 
 		return result, nil
 	}
 	result.body = body
+	// 200 不等于契约成立：new-api 错误信封、维护页或其它 JSON 也会是 2xx。
+	// 只有在 body 不是 Sub2API usage 契约时才尝试 new-api 兜底；上游明确判
+	// Key 无效（isValid=false）时不再换端点。
+	if _, parseErr := parseUpstreamBalanceResponse(body); parseErr != nil && !errors.Is(parseErr, errUpstreamBalanceInvalidKey) {
+		if fallback, fallbackErr := s.fallbackBalanceNewAPI(ctx, account, normalizedBaseURL, proxyURL, now, result); fallbackErr == nil && fallback.kind != "" {
+			return fallback, nil
+		}
+	}
+	result.kind = upstreamKindSub2API
 	return result, nil
 }
 
@@ -249,10 +269,14 @@ func upstreamBalanceSnapshotFromResult(
 		case result.status < 200 || result.status >= 300:
 			reason = upstreamBalanceFailureReason(result.status)
 		default:
-			data, err := parseUpstreamBalanceResponse(result.body)
+			data := result.data
+			var err error
+			if data == nil {
+				data, err = parseUpstreamBalanceResponse(result.body)
+			}
 			if err == nil {
 				return &UpstreamBalanceSnapshot{
-					Status:        UpstreamBillingProbeStatusOK,
+					Status:        upstreamBalanceDataStatus(data),
 					Data:          data,
 					ReceivedAt:    probeTimePtr(now),
 					FreshUntil:    probeTimePtr(now.Add(2 * time.Duration(intervalMinutes) * time.Minute)),
@@ -285,6 +309,45 @@ func upstreamBalanceSnapshotFromResult(
 		snapshot.FreshUntil = previous.FreshUntil
 	}
 	return snapshot
+}
+
+// upstreamBalanceDataStatus 决定一次解析成功的余额快照对外显示什么状态。
+//
+// 读到有限金额（Key 剩余额度或账户钱包余额）时是 ok。只有「不限额」标记、却
+// 没有任何可以显示的金额时才是 unlimited：new-api 的无限额度套餐就是这种
+// 形态——dashboard 账单给的是 1e8 哨兵（不是余额），但 /api/usage/token/ 能
+// 报出已用金额。把它判成 unsupported 会让页面以为探测坏了，实际它只是没有
+// 有限余额可显示。
+func upstreamBalanceDataStatus(data map[string]any) string {
+	if data == nil {
+		return UpstreamBillingProbeStatusOK
+	}
+	unlimited, _ := data["unlimited"].(bool)
+	if !unlimited {
+		return UpstreamBillingProbeStatusOK
+	}
+	if _, hasRemaining := data["remaining"].(float64); hasRemaining {
+		return UpstreamBillingProbeStatusOK
+	}
+	if _, hasWallet := data["wallet_balance"].(float64); hasWallet {
+		return UpstreamBillingProbeStatusOK
+	}
+	return UpstreamBillingProbeStatusUnlimited
+}
+
+// upstreamBalanceDataHasFiniteMoney 报告解析结果里有没有可显示、可累加的有限
+// 金额。没有时调用方才知道该去读账户管理接口或 legacy 账户钱包。
+func upstreamBalanceDataHasFiniteMoney(data map[string]any) bool {
+	if data == nil {
+		return false
+	}
+	if _, ok := data["remaining"].(float64); ok {
+		return true
+	}
+	if _, ok := data["wallet_balance"].(float64); ok {
+		return true
+	}
+	return false
 }
 
 // upstreamBalanceFailureReason 把余额端点的拒绝状态映射成稳定文本，供页面

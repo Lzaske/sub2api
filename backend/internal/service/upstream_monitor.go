@@ -56,6 +56,7 @@ var UpstreamMonitorBeijingZone = time.FixedZone("CST", int(upstreamMonitorBeijin
 
 const (
 	UpstreamBalanceStatusOK          = "ok"
+	UpstreamBalanceStatusUnlimited   = "unlimited"
 	UpstreamBalanceStatusPending     = "pending"
 	UpstreamBalanceStatusStale       = "stale"
 	UpstreamBalanceStatusFailed      = "failed"
@@ -105,6 +106,16 @@ type UpstreamMonitorAccount struct {
 	LastSampledAt   *time.Time `json:"last_sampled_at,omitempty"`
 	AlertThreshold  *float64   `json:"alert_threshold,omitempty"`
 	AlertEnabled    bool       `json:"alert_enabled"`
+	// Site 是账号 base_url 的主机名（去掉协议与路径）。同一个 Site 的多个渠道
+	// 共用一份站点余额，列表与合计都按 Site 合并，避免同一份钱被重复显示。
+	Site string `json:"site,omitempty"`
+	// SiteChannels 是这一行代表的渠道数：仅当列表已按 Site 合并时才有值；
+	// 大于 1 表示这一行是某个站点的合并行。
+	SiteChannels int64 `json:"site_channels,omitempty"`
+	// Platforms 是合并行里出现过的平台（去重、升序）。同一站点可以挂多个
+	// 供应商（platform）的渠道，合并成一行后由它说明组内有哪几个平台；
+	// 单渠道行只有它自己的平台。
+	Platforms []string `json:"platforms,omitempty"`
 	// Usage is the plan, quota windows and expiry already present in the
 	// stored balance snapshot; it is nil for upstreams that report none.
 	Usage *UpstreamUsageSummary `json:"usage,omitempty"`
@@ -768,7 +779,7 @@ func normalizeUpstreamMonitorFilter(filter UpstreamMonitorFilter) UpstreamMonito
 	switch strings.TrimSpace(filter.BalanceStatus) {
 	case "", "all":
 		filter.BalanceStatus = ""
-	case UpstreamBalanceStatusOK, UpstreamBalanceStatusPending, UpstreamBalanceStatusStale, UpstreamBalanceStatusFailed, UpstreamBalanceStatusUnsupported, UpstreamBalanceStatusUnknown:
+	case UpstreamBalanceStatusOK, UpstreamBalanceStatusUnlimited, UpstreamBalanceStatusPending, UpstreamBalanceStatusStale, UpstreamBalanceStatusFailed, UpstreamBalanceStatusUnsupported, UpstreamBalanceStatusUnknown:
 		filter.BalanceStatus = strings.TrimSpace(filter.BalanceStatus)
 	default:
 		filter.BalanceStatus = ""
@@ -792,12 +803,15 @@ func normalizeUpstreamMonitorFilter(filter UpstreamMonitorFilter) UpstreamMonito
 }
 
 // finalize converts the stored "ok" into "stale" once its freshness window has
-// elapsed, so the page shows the same status the account list shows.
+// elapsed, so the page shows the same status the account list shows. Unlimited
+// rows (no finite balance, only used amount) age the same way: their used figure
+// must not look current forever.
 func (a *UpstreamMonitorAccount) finalize(now time.Time) {
 	if a.BalanceStatus == "" {
 		a.BalanceStatus = UpstreamBalanceStatusUnknown
 	}
-	if a.BalanceStatus == UpstreamBalanceStatusOK && a.BalanceFreshTo != nil && now.After(*a.BalanceFreshTo) {
+	if (a.BalanceStatus == UpstreamBalanceStatusOK || a.BalanceStatus == UpstreamBalanceStatusUnlimited) &&
+		a.BalanceFreshTo != nil && now.After(*a.BalanceFreshTo) {
 		a.BalanceStatus = UpstreamBalanceStatusStale
 	}
 }
@@ -1074,7 +1088,7 @@ func ParseUpstreamUsageSummary(raw string) *UpstreamUsageSummary {
 	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
 		return nil
 	}
-	if stored.Status != UpstreamBillingProbeStatusOK {
+	if stored.Status != UpstreamBillingProbeStatusOK && stored.Status != UpstreamBillingProbeStatusUnlimited {
 		// Preserve the previously observed plan_name across non-ok snapshots
 		// (failed/pending/unsupported/stale) so the operations table keeps
 		// showing the token/plan label without exposing stale quota windows.

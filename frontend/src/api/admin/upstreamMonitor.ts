@@ -6,7 +6,7 @@
 
 import { apiClient } from '../client'
 
-export type UpstreamBalanceStatus = 'ok' | 'pending' | 'stale' | 'failed' | 'unsupported' | 'unknown'
+export type UpstreamBalanceStatus = 'ok' | 'unlimited' | 'pending' | 'stale' | 'failed' | 'unsupported' | 'unknown'
 
 export type UpstreamSiteKind = 'sub2api' | 'newapi' | 'openai_compatible' | 'official' | 'custom'
 
@@ -28,6 +28,12 @@ export interface UpstreamMonitorAccount {
   balance_read_at: string | null
   balance_fresh_until: string | null
   balance_error?: string
+  // Site 是账号 base_url 的主机名。同一个 Site 的多个渠道共用一份站点余额，
+  // 列表与合计都已按 Site 合并，SiteChannels 是这一行代表的渠道数，
+  // Platforms 是组内出现过的平台（去重、升序）。
+  site?: string
+  site_channels?: number
+  platforms?: string[]
   rate: number | null
   rate_status?: string
   rate_synced?: number | null
