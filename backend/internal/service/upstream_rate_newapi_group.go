@@ -112,8 +112,12 @@ func parseUpstreamNewAPIMgmtGroupRatio(body []byte, group string) (float64, stri
 	return ratio, desc, nil
 }
 
-// upstreamNewAPITokenEntry 是 GET /api/token/ 返回的一条令牌。key 是完整明文，
-// 只在内存里与账号自己的推理 Key 比较，绝不写进日志、快照、错误串或接口返回。
+// upstreamNewAPITokenEntry 是 GET /api/token/ 返回的一条令牌。key 只在内存里与
+// 账号自己的推理 Key 比较，绝不写进日志、快照、错误串或接口返回。
+//
+// 注意 key 不一定是明文：部分 new-api 部署（实测 zzone）会把 key 掩码后返回
+// （如 sk-99wj****7s9Q），只有前 4 + 后 4 位可见。匹配口径见
+// upstreamNewAPITokenKeyMatches / upstreamNewAPITokenKeyMaskMatches。
 type upstreamNewAPITokenEntry struct {
 	Key   *string `json:"key"`
 	Group *string `json:"group"`
@@ -145,9 +149,47 @@ func parseUpstreamNewAPITokens(body []byte) ([]upstreamNewAPITokenEntry, int, er
 
 // upstreamNewAPITokenKeyMatches 比较账号的推理 Key 与令牌列表里的 key：两边都
 // 去掉可选的 sk- 前缀后全等比较（站点存的前缀不统一，键值本身大小写敏感）。
+// 这是明文站点的快路径；掩码站点走 upstreamNewAPITokenKeyMaskMatches。
 func upstreamNewAPITokenKeyMatches(accountKey, tokenKey string) bool {
 	return strings.TrimPrefix(strings.TrimSpace(accountKey), "sk-") ==
 		strings.TrimPrefix(strings.TrimSpace(tokenKey), "sk-")
+}
+
+// upstreamNewAPITokenMaskEdge 是掩码 key 两侧保留的可见字符数。new-api 的掩码
+// 形如 sk-99wj****7s9Q：去掉前缀后可见前 4 + 后 4 位，中间固定是星号。
+const upstreamNewAPITokenMaskEdge = 4
+
+// upstreamNewAPITokenKeyMaskMatches 判断令牌列表里那条**被掩码**的 key 是否可能
+// 属于账号的推理 Key。部分 new-api 部署不返回明文 key，只返回掩码，此时全等比较
+// 必然失败，倍率会误判成「取不到」。
+//
+// 口径（宁可漏判不可错判）：两边去掉 sk- 前缀后，掩码必须满足「前 4 + 后 4 可见、
+// 中间全是 *」，再与账号 Key 的前 4 / 后 4 位比较。掩码命中不等于确认——调用方
+// （fetchNewAPIUpstreamTokenGroup）要求整份令牌列表里**唯一命中**才采用，命中 0 个
+// 或多个都按未命中处理。
+func upstreamNewAPITokenKeyMaskMatches(accountKey, tokenKey string) bool {
+	masked := strings.TrimPrefix(strings.TrimSpace(tokenKey), "sk-")
+	if !strings.Contains(masked, "*") {
+		return false
+	}
+	plain := strings.TrimPrefix(strings.TrimSpace(accountKey), "sk-")
+	if strings.Contains(plain, "*") {
+		return false
+	}
+	if len(masked) <= 2*upstreamNewAPITokenMaskEdge || len(plain) < 2*upstreamNewAPITokenMaskEdge {
+		return false
+	}
+	prefix := masked[:upstreamNewAPITokenMaskEdge]
+	suffix := masked[len(masked)-upstreamNewAPITokenMaskEdge:]
+	if strings.Contains(prefix, "*") || strings.Contains(suffix, "*") {
+		return false
+	}
+	for _, r := range masked[upstreamNewAPITokenMaskEdge : len(masked)-upstreamNewAPITokenMaskEdge] {
+		if r != '*' {
+			return false
+		}
+	}
+	return strings.HasPrefix(plain, prefix) && strings.HasSuffix(plain, suffix)
 }
 
 // upstreamNewAPITokensURL 把分页参数拼到站点根的 /api/token/ 上。不能直接交给
@@ -159,7 +201,13 @@ func upstreamNewAPITokensURL(baseURL string, page, size int) string {
 
 // fetchNewAPIUpstreamTokenGroup 按账号自己的推理 Key 在令牌列表里找到那条令牌，
 // 返回它所属分组名。total 大于本页条数时继续翻页（上限 upstreamNewAPITokenMaxPages
-// 页），命中即停。返回最后一次 http 码（不含令牌）用于错误串。
+// 页）。返回最后一次 http 码（不含令牌）用于错误串。
+//
+// 匹配两段：
+//  1. 明文快路径：任意一页上全等命中即返回（保留原行为，命中即停）。
+//  2. 掩码兜底：站点只返回掩码 key（sk-99wj****7s9Q）时全等必然失败。此时收集整份
+//     列表里所有掩码命中，**唯一命中才采用**；命中 0 个或多个都按未命中处理，交给
+//     调用方退回 /api/user/self 的用户默认分组，错误串口径不变。
 func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamTokenGroup(
 	ctx context.Context,
 	account *Account,
@@ -167,6 +215,7 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamTokenGroup(
 	now time.Time,
 ) (string, int, error) {
 	lastStatus := 0
+	maskedGroups := make([]string, 0, 2)
 	for page := 1; page <= upstreamNewAPITokenMaxPages; page++ {
 		reply := s.fetchUpstreamMgmtEndpoint(ctx, account, proxyURL,
 			upstreamNewAPITokensURL(baseURL, page, upstreamNewAPITokenPageSize),
@@ -183,16 +232,25 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamTokenGroup(
 			if entry.Key == nil || entry.Group == nil {
 				continue
 			}
-			if !upstreamNewAPITokenKeyMatches(accountKey, *entry.Key) {
+			group := strings.TrimSpace(*entry.Group)
+			if upstreamNewAPITokenKeyMatches(accountKey, *entry.Key) {
+				if group != "" {
+					return group, lastStatus, nil
+				}
 				continue
 			}
-			if group := strings.TrimSpace(*entry.Group); group != "" {
-				return group, lastStatus, nil
+			if group != "" && upstreamNewAPITokenKeyMaskMatches(accountKey, *entry.Key) {
+				maskedGroups = append(maskedGroups, group)
 			}
 		}
 		if len(entries) == 0 || total <= page*upstreamNewAPITokenPageSize {
-			return "", lastStatus, nil
+			break
 		}
+	}
+	// 掩码只能确认「前 4 + 后 4」，必须唯一命中才敢认；多命中说明掩码在该站点不够
+	// 区分，宁可退回兜底也不猜。
+	if len(maskedGroups) == 1 {
+		return maskedGroups[0], lastStatus, nil
 	}
 	return "", lastStatus, nil
 }
