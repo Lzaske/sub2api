@@ -437,3 +437,222 @@ func TestOpenAISchedulingIgnoresNewAPIUpstreamGroupRate(t *testing.T) {
 	require.True(t, ok)
 	require.InDelta(t, initialRate, scheduling, 1e-9, "scheduling must fall back to the manual rate_multiplier")
 }
+
+// upstreamRateTestEnvelopedTokensResponse 造 new-api 新形态的一页令牌响应：data 是
+// {"items":[...],"page":1,"page_size":100,"total":N} 对象（实测 zzone / hejuapi /
+// 远桥云），与老站点的数组形态并存。
+func upstreamRateTestEnvelopedTokensResponse(total int, entries ...string) *http.Response {
+	return upstreamNewAPIProbeTestResponse(http.StatusOK, fmt.Sprintf(
+		`{"success":true,"data":{"items":[%s],"page":1,"page_size":100,"total":%d}}`,
+		strings.Join(entries, ","), total))
+}
+
+// ⑨ data 是 {items,...} 对象形态时也必须解析成功，并继续走掩码唯一命中拿分组。
+// 0.2.39 只声明了数组形态，在 zzone / hejuapi / 远桥云三个站点上解析必失败，
+// 掩码比较一次都跑不到。
+func TestUpstreamNewAPIRateReadsEnvelopedTokenList(t *testing.T) {
+	initialRate := 0.08
+	account := upstreamRateTestAccount(initialRate)
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	svc, recorder := upstreamRateTestService(repo,
+		upstreamRateTestEnvelopedTokensResponse(10,
+			upstreamRateTestTokenEntry("sk-other-key", "GPT pro"),
+			upstreamRateTestTokenEntry("sk-"+upstreamRateTestMaskedKey(upstreamRateTestAccountKey), "Grok heavy")),
+		upstreamRateTestGroupsResponse(`{"success":true,"data":{"Grok heavy":{"desc":"Grok heavy","ratio":0.139}}}`),
+	)
+
+	snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
+	require.Equal(t, "Grok heavy", snapshot.Data["group_name"])
+	require.InDelta(t, 0.139, snapshot.Data["effective_rate_multiplier"], 1e-9)
+	require.Len(t, recorder.requests, 2, "data.total=10 小于一页，不该再翻页")
+	require.Equal(t, initialRate, *account.RateMultiplier)
+}
+
+// ⑩ 对象形态下翻页只看 data.total（实测顶层没有 total）：第一页 100 条未命中，
+// 必须继续取 p=2。
+func TestUpstreamNewAPIRateEnvelopedTotalDrivesPagination(t *testing.T) {
+	initialRate := 0.08
+	account := upstreamRateTestAccount(initialRate)
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+
+	firstPage := make([]string, 0, upstreamNewAPITokenPageSize)
+	for i := 0; i < upstreamNewAPITokenPageSize; i++ {
+		firstPage = append(firstPage, upstreamRateTestTokenEntry(fmt.Sprintf("sk-other-%03d", i), "GPT pro"))
+	}
+	svc, recorder := upstreamRateTestService(repo,
+		upstreamRateTestEnvelopedTokensResponse(150, firstPage...),
+		upstreamRateTestEnvelopedTokensResponse(150, upstreamRateTestTokenEntry(upstreamRateTestAccountKey, "生图模型")),
+		upstreamRateTestGroupsResponse(`{"success":true,"data":{"生图模型":{"ratio":1}}}`),
+	)
+
+	snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
+	require.Equal(t, "生图模型", snapshot.Data["group_name"])
+	require.InDelta(t, 1.0, snapshot.Data["effective_rate_multiplier"], 1e-9)
+	require.Len(t, recorder.requests, 3)
+	require.Equal(t, "https://relay.example.com/api/token/?p=1&size=100", recorder.requests[0].URL.String())
+	require.Equal(t, "https://relay.example.com/api/token/?p=2&size=100", recorder.requests[1].URL.String())
+}
+
+// ⑪ 对象形态没有 total 时不能崩、也不能无限翻页：按本页条数收尾，转回用户默认
+// 分组。
+func TestUpstreamNewAPIRateEnvelopedTokenListWithoutTotal(t *testing.T) {
+	initialRate := 0.08
+	account := upstreamRateTestAccount(initialRate)
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	svc, recorder := upstreamRateTestService(repo,
+		upstreamNewAPIProbeTestResponse(http.StatusOK,
+			`{"success":true,"data":{"items":[`+upstreamRateTestTokenEntry("sk-other-key", "GPT pro")+`],"page":1,"page_size":100}}`),
+		upstreamRateTestSelfResponse("vip"),
+		upstreamRateTestGroupsResponse(`{"success":true,"data":{"vip":{"ratio":0.39}}}`),
+	)
+
+	snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamBillingProbeStatusOK, snapshot.Status)
+	require.Equal(t, "vip", snapshot.Data["group_name"])
+	require.InDelta(t, 0.39, snapshot.Data["effective_rate_multiplier"], 1e-9)
+	require.Len(t, recorder.requests, 3, "缺 total 时第一页就收尾，不取 p=2")
+	require.Equal(t, "https://relay.example.com/api/user/self", recorder.requests[1].URL.String())
+}
+
+// ⑫ 两种形态的解析口径：数组形态仍用顶层 total；对象形态只认 data.total
+// （顶层 total 即使存在也不采用）；缺 total 时等于本页条数。
+func TestParseUpstreamNewAPITokensAcceptsBothShapes(t *testing.T) {
+	entries, total, err := parseUpstreamNewAPITokens([]byte(
+		`{"success":true,"data":[{"key":"sk-a","group":"vip"}],"total":42}`))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, "vip", *entries[0].Group)
+	require.Equal(t, 42, total, "数组形态沿用顶层 total")
+
+	entries, total, err = parseUpstreamNewAPITokens([]byte(
+		`{"success":true,"data":{"items":[{"key":"sk-a","group":"vip"}],"page":1,"page_size":100,"total":10},"total":999}`))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, 10, total, "对象形态的总数只看 data.total")
+
+	entries, total, err = parseUpstreamNewAPITokens([]byte(
+		`{"success":true,"data":{"items":[{"key":"sk-a","group":"vip"}],"page":1,"page_size":100}}`))
+	require.NoError(t, err)
+	require.Len(t, entries, 1)
+	require.Equal(t, 1, total, "缺 total 时等于本页条数")
+
+	_, _, err = parseUpstreamNewAPITokens([]byte(`{"success":true,"data":"unexpected"}`))
+	require.Error(t, err, "无法识别的 data 形态仍按不可解析处理")
+
+	// 对象形态缺 items 必须报错，不能静默当成 0 条（否则会退回用户默认分组、
+	// 可能用错分组的倍率）。
+	_, _, err = parseUpstreamNewAPITokens([]byte(`{"success":true,"data":{}}`))
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "has no items")
+
+	_, _, err = parseUpstreamNewAPITokens([]byte(`{"success":true,"data":{"records":[],"total":5}}`))
+	require.Error(t, err, "换了键名的对象形态也不能被当成空列表")
+	require.Contains(t, err.Error(), "has no items")
+
+	// "items": null 是 Go 空切片序列化的正常结果，按空列表处理。
+	entries, total, err = parseUpstreamNewAPITokens([]byte(
+		`{"success":true,"data":{"items":null,"page":1,"page_size":100,"total":0}}`))
+	require.NoError(t, err)
+	require.Len(t, entries, 0)
+	require.Equal(t, 0, total)
+}
+
+// ⑬ ratio 既接受数字也接受数字字符串；单个分组写坏只让该组不可用，其它组照常
+// 可用，绝不因此让整张分组表失败。
+func TestParseUpstreamNewAPIMgmtGroupRatioAcceptsQuotedAndIsolatesBadGroups(t *testing.T) {
+	body := []byte(`{"success":true,"data":{` +
+		`"auto":{"desc":"auto","ratio":"1"},` +
+		`"vip":{"ratio":0.39},` +
+		`"badDesc":{"desc":123,"ratio":0.5},` +
+		`"notObject":"notobject",` +
+		`"bad":{"ratio":"abc"},` +
+		`"boolish":{"ratio":true},` +
+		`"nullish":{"ratio":null},` +
+		`"missing":{}` +
+		`}}`)
+
+	ratio, desc, err := parseUpstreamNewAPIMgmtGroupRatio(body, "auto")
+	require.NoError(t, err, "字符串形态的 ratio 必须能解析")
+	require.InDelta(t, 1.0, ratio, 1e-9)
+	require.Equal(t, "auto", desc)
+
+	ratio, _, err = parseUpstreamNewAPIMgmtGroupRatio(body, "vip")
+	require.NoError(t, err)
+	require.InDelta(t, 0.39, ratio, 1e-9)
+
+	// desc 写成数字不能拖垮整组：ratio 照常可用，描述按没给处理。
+	ratio, desc, err = parseUpstreamNewAPIMgmtGroupRatio(body, "badDesc")
+	require.NoError(t, err)
+	require.InDelta(t, 0.5, ratio, 1e-9)
+	require.Equal(t, "", desc)
+
+	for _, group := range []string{"notObject", "bad", "boolish", "nullish", "missing"} {
+		_, _, err := parseUpstreamNewAPIMgmtGroupRatio(body, group)
+		require.Error(t, err, "分组 %q 的坏值必须只让该组不可用", group)
+		require.Contains(t, err.Error(), "carries no usable ratio")
+	}
+
+	_, _, err = parseUpstreamNewAPIMgmtGroupRatio(body, "ghost")
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "is not listed")
+
+	// 十六进制浮点、NaN/Inf 这类非十进制写法一律判不可用，不猜数值。
+	for _, invalid := range []string{"-2", "NaN", "Inf", "0x1p-2"} {
+		bad := []byte(`{"success":true,"data":{"g":{"ratio":"` + invalid + `"}}}`)
+		_, _, err := parseUpstreamNewAPIMgmtGroupRatio(bad, "g")
+		require.Error(t, err, "ratio=%s 不许被当成可用值", invalid)
+		require.Contains(t, err.Error(), "carries no usable ratio")
+	}
+}
+
+// ⑭ 令牌列表解析失败的原因必须留在最终的 ratio 错误串里。0.2.39 只拼 codes，
+// 真因被下游的 `group "default" is not listed` 盖住，排障方向被带偏。
+func TestUpstreamNewAPIRateRatioErrorKeepsTokenListFailure(t *testing.T) {
+	initialRate := 0.08
+	account := upstreamRateTestAccount(initialRate)
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	svc, recorder := upstreamRateTestService(repo,
+		upstreamNewAPIProbeTestResponse(http.StatusOK, `{"success":true,"data":"unexpected"}`),
+		upstreamRateTestSelfResponse("default"),
+		upstreamRateTestGroupsResponse(`{"success":true,"data":{"vip":{"ratio":0.39}}}`),
+	)
+
+	snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status)
+	require.Nil(t, snapshot.Data)
+	require.Contains(t, snapshot.LastError, upstreamNewAPIRateUnavailableReason)
+	require.Contains(t, snapshot.LastError, "tokens=200")
+	require.Contains(t, snapshot.LastError, "token list:", "最初的真因不能被下游错误盖住")
+	require.Contains(t, snapshot.LastError, `group "default" is not listed`)
+	require.NotContains(t, snapshot.LastError, upstreamRateTestToken)
+	require.NotContains(t, snapshot.LastError, upstreamRateTestAccountKey)
+	require.Len(t, recorder.requests, 3)
+	require.Equal(t, initialRate, *account.RateMultiplier)
+}
+
+// ⑮ groupErr 为空时错误串不许多出空格。
+func TestUpstreamNewAPIRateRatioErrorHasNoTrailingSpace(t *testing.T) {
+	initialRate := 0.08
+	account := upstreamRateTestAccount(initialRate)
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	svc, _ := upstreamRateTestService(repo,
+		upstreamRateTestTokensResponse(1, upstreamRateTestTokenEntry(upstreamRateTestAccountKey, "ghost")),
+		upstreamRateTestGroupsResponse(`{"success":true,"data":{"other":{"ratio":1}}}`),
+	)
+
+	snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status)
+	require.Nil(t, snapshot.Data)
+	require.Equal(t,
+		`rate: group ratio unavailable (tokens=200 groups=200 ratio:new-api group "ghost" is not listed)`,
+		snapshot.LastError,
+		"groupErr 为空时错误串必须逐字一致，末尾不许多空格")
+	require.Equal(t, initialRate, *account.RateMultiplier)
+}

@@ -1,11 +1,14 @@
 package service
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -54,15 +57,80 @@ const (
 )
 
 // upstreamNewAPIMgmtGroupEntry 是 /api/user/self/groups 里一个分组的定义。
+// ratio 实测有两种写法：数字 0.26，以及数字字符串 "1"（远桥云），两种都要认。
+// desc 只是展示文本，写成数字/布尔时按「没给」处理，不让它拖垮整张表。
 type upstreamNewAPIMgmtGroupEntry struct {
-	Desc  *string  `json:"desc"`
-	Ratio *float64 `json:"ratio"`
+	Desc  upstreamNewAPIText  `json:"desc"`
+	Ratio upstreamNewAPIRatio `json:"ratio"`
+}
+
+// upstreamNewAPIText 是分组描述这类「可有可无的展示文本」。上游偶尔把本该是
+// 字符串的字段写成数字，这里一律当没给，而不是让 json.Unmarshal 把整表打回。
+type upstreamNewAPIText struct {
+	Value string
+	Valid bool
+}
+
+func (t *upstreamNewAPIText) UnmarshalJSON(raw []byte) error {
+	t.Value, t.Valid = "", false
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) || trimmed[0] != '"' {
+		return nil
+	}
+	var quoted string
+	if err := json.Unmarshal(trimmed, &quoted); err != nil {
+		return nil
+	}
+	t.Value, t.Valid = quoted, true
+	return nil
+}
+
+// upstreamNewAPIRatio 是分组 ratio 的容错解析结果。单个分组写错绝不能让整张
+// 分组表反序列化失败（实测远桥云 data.auto.ratio 是字符串 "1"，直接把整表打回），
+// 因此这里不返回解析错误，只把这一组标成不可用。
+type upstreamNewAPIRatio struct {
+	Value float64
+	// Valid 表示这一组确实给出了有限数值。缺字段、null、非数字字符串、布尔或
+	// 对象一律为 false；调用方据此报「不可用」，绝不伪装成 0 或 1。
+	Valid bool
+}
+
+// UnmarshalJSON 同时接受 JSON 数字与数字字符串：先去掉字符串引号，再统一交给
+// strconv.ParseFloat。无法识别时只清零本组，不影响同表其它分组。
+func (r *upstreamNewAPIRatio) UnmarshalJSON(raw []byte) error {
+	r.Value = 0
+	r.Valid = false
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	text := string(trimmed)
+	if trimmed[0] == '"' {
+		var quoted string
+		if err := json.Unmarshal(trimmed, &quoted); err != nil {
+			return nil
+		}
+		text = strings.TrimSpace(quoted)
+	}
+	// 只放行十进制：strconv.ParseFloat 还会接受 0x1p-2 这类十六进制浮点，
+	// 上游的分组倍率不会长成那样，宁可判不可用也不猜。
+	if strings.ContainsAny(text, "xXpP_") {
+		return nil
+	}
+	value, err := strconv.ParseFloat(text, 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) {
+		return nil
+	}
+	r.Value, r.Valid = value, true
+	return nil
 }
 
 // upstreamNewAPIMgmtGroupsResponse 是 GET /api/user/self/groups 的响应。
+// data 的每个分组先按原始 JSON 收下，再逐个解码：单个分组写成字符串或字段
+// 类型不对，只让那一组不可用，不会连累整张表。
 type upstreamNewAPIMgmtGroupsResponse struct {
-	Success *bool                                   `json:"success"`
-	Data    map[string]upstreamNewAPIMgmtGroupEntry `json:"data"`
+	Success *bool                      `json:"success"`
+	Data    map[string]json.RawMessage `json:"data"`
 }
 
 // parseUpstreamNewAPIMgmtUserGroup 读取 GET /api/user/self 的 data.group。
@@ -97,17 +165,22 @@ func parseUpstreamNewAPIMgmtGroupRatio(body []byte, group string) (float64, stri
 	if response.Success != nil && !*response.Success {
 		return 0, "", fmt.Errorf("new-api management api returned success=false")
 	}
-	entry, ok := response.Data[group]
+	raw, ok := response.Data[group]
 	if !ok {
 		return 0, "", fmt.Errorf("new-api group %q is not listed", group)
 	}
-	ratio, ok := finiteUpstreamBalanceNumber(entry.Ratio)
-	if !ok || ratio < 0 {
+	var entry upstreamNewAPIMgmtGroupEntry
+	if err := json.Unmarshal(raw, &entry); err != nil {
+		// 分组值不是对象（例如 "notobject"）属于结构性坏值：只让这一组不可用。
+		return 0, "", fmt.Errorf("new-api group %q carries no usable ratio", group)
+	}
+	ratio := entry.Ratio.Value
+	if !entry.Ratio.Valid || ratio < 0 {
 		return 0, "", fmt.Errorf("new-api group %q carries no usable ratio", group)
 	}
 	desc := ""
-	if entry.Desc != nil {
-		desc = sanitizeUpstreamBalanceText(*entry.Desc, upstreamNewAPIRateMaxGroupRunes)
+	if entry.Desc.Valid {
+		desc = sanitizeUpstreamBalanceText(entry.Desc.Value, upstreamNewAPIRateMaxGroupRunes)
 	}
 	return ratio, desc, nil
 }
@@ -124,10 +197,69 @@ type upstreamNewAPITokenEntry struct {
 }
 
 // upstreamNewAPITokensResponse 是 GET /api/token/?p=&size= 的响应（分页）。
+// data 有两种形态，实测都属于正常部署：
+//   - 数组：[{...},{...}]（老站点，总数写在顶层 total）；
+//   - 对象：{"items":[...],"page":1,"page_size":100,"total":10}
+//     （zzone / hejuapi / 远桥云，总数在 data.total）。
+//
+// 只接受数组会让对象形态必然解析失败，整条倍率路径就断在掩码比较之前。
 type upstreamNewAPITokensResponse struct {
-	Success *bool                      `json:"success"`
-	Data    []upstreamNewAPITokenEntry `json:"data"`
-	Total   *float64                   `json:"total"`
+	Success *bool                   `json:"success"`
+	Data    upstreamNewAPITokenPage `json:"data"`
+	// Total 只对数组形态有效；对象形态的总数在 data.total，不使用本字段。
+	Total *float64 `json:"total"`
+}
+
+// upstreamNewAPITokenPage 同时容纳 data 的两种形态，并记住收到的是哪一种：
+// 分页判断该读哪个 total 取决于形态，不能混用。
+type upstreamNewAPITokenPage struct {
+	Items []upstreamNewAPITokenEntry
+	Total *float64
+	// Enveloped 表示 data 是 {"items",...} 对象形态（总数在 data.total）。
+	Enveloped bool
+}
+
+// UnmarshalJSON 按 data 的首字符区分形态：'[' 走数组，'{' 走对象信封，其它
+// 一律按不可解析处理（保留原失败口径，不做猜测）。
+func (p *upstreamNewAPITokenPage) UnmarshalJSON(raw []byte) error {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil
+	}
+	switch trimmed[0] {
+	case '[':
+		return json.Unmarshal(trimmed, &p.Items)
+	case '{':
+		var envelope struct {
+			Items json.RawMessage `json:"items"`
+			Total json.RawMessage `json:"total"`
+		}
+		if err := json.Unmarshal(trimmed, &envelope); err != nil {
+			return err
+		}
+		// 键完全缺失（如 data:{} 或 {"records":[...],"total":5}）必须报错：
+		// 静默当成 0 条令牌会让人以为「这站点没有令牌」，接着退回用户默认分组，
+		// 可能用错分组的倍率，比解析失败更难查。
+		if len(envelope.Items) == 0 {
+			return fmt.Errorf("token list envelope has no items")
+		}
+		var items []upstreamNewAPITokenEntry
+		if err := json.Unmarshal(envelope.Items, &items); err != nil {
+			return err
+		}
+		p.Items = items
+		// "items": null 是 Go 空切片序列化的正常结果，按空列表处理。
+		if len(envelope.Total) > 0 {
+			var total float64
+			if err := json.Unmarshal(envelope.Total, &total); err == nil {
+				p.Total = &total
+			}
+		}
+		p.Enveloped = true
+		return nil
+	default:
+		return fmt.Errorf("unexpected new-api token list data shape")
+	}
 }
 
 // parseUpstreamNewAPITokens 解析一页令牌，返回条目与该用户的令牌总数（缺省等于
@@ -140,11 +272,17 @@ func parseUpstreamNewAPITokens(body []byte) ([]upstreamNewAPITokenEntry, int, er
 	if response.Success != nil && !*response.Success {
 		return nil, 0, fmt.Errorf("new-api token api returned success=false")
 	}
-	total := len(response.Data)
-	if value, ok := finiteUpstreamBalanceNumber(response.Total); ok && value >= 0 {
+	total := len(response.Data.Items)
+	// 对象形态只认 data.total（实测顶层没有 total）；数组形态沿用顶层 total，
+	// 缺省等于本页条数。
+	totalValue := response.Data.Total
+	if !response.Data.Enveloped {
+		totalValue = response.Total
+	}
+	if value, ok := finiteUpstreamBalanceNumber(totalValue); ok && value >= 0 {
 		total = int(value)
 	}
-	return response.Data, total, nil
+	return response.Data.Items, total, nil
 }
 
 // upstreamNewAPITokenKeyMatches 比较账号的推理 Key 与令牌列表里的 key：两边都
@@ -372,7 +510,15 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamGroupRate(
 	}
 	ratio, desc, err := parseUpstreamNewAPIMgmtGroupRatio(groupsReply.body, group)
 	if err != nil {
-		detail := redactUpstreamSecret(strings.Join(codes, " ")+" ratio:"+err.Error(), token)
+		detail := strings.Join(codes, " ") + " ratio:" + err.Error()
+		if groupErr != "" {
+			// 令牌列表/用户分组的失败最先发生，也最该被看见；不拼进来就会被
+			// 下游的「分组不在列表里」完全盖住（0.2.39 的排障正是被带偏的）。
+			// groupErr 为空时不留多余空格。
+			detail += " " + groupErr
+		}
+		// 先脱敏再共用：返回值与错误串必须是同一份已脱敏文本。
+		detail = redactUpstreamSecret(detail, token)
 		return nil, detail, groupsReply.status,
 			fmt.Errorf("new-api group ratios unavailable (%s)", detail)
 	}
