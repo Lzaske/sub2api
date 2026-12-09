@@ -1797,6 +1797,10 @@ func filterSchedulerUpstreamBillingProbe(value any) map[string]any {
 	}
 	filteredData := make(map[string]any)
 	for _, key := range []string{
+		// source 标记倍率来源（例如 newapi_group_ratio）。调度侧的守卫
+		// 靠它把「new-api 分组 ratio」排除在调度倍率之外：投影一旦丢掉
+		// 这个键，守卫读不到来源，探测到的分组倍率就会重新参与排序。
+		"source",
 		"billing_scope",
 		"resolved_rate_multiplier",
 		"peak_rate_enabled",
