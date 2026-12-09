@@ -3142,6 +3142,12 @@ func openAIFreshUpstreamBillingRate(account *Account, now time.Time) (float64, b
 		snapshot.ReceivedAt == nil || snapshot.ReceivedAt.IsZero() {
 		return 0, false
 	}
+	// new-api 的分组 ratio 只描述上游声明，不参与本地调度/成本排序：否则上游
+	// 自报的倍数会直接改变选号权重，而实际结算仍按手工 accounts.rate_multiplier。
+	// 这里返回 false，让 openAISchedulingRate 回退到手工倍率。
+	if source, _ := snapshot.Data["source"].(string); source == upstreamNewAPIRateSourceValue {
+		return 0, false
+	}
 	receivedAt := *snapshot.ReceivedAt
 	freshUntil := snapshot.FreshUntil
 	if freshUntil == nil && snapshot.Status == UpstreamBillingProbeStatusOK {

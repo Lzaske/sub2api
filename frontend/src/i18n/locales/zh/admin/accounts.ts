@@ -1373,6 +1373,18 @@ export default {
       bedrockApiKeyLeaveEmpty: '留空以保持当前密钥',
       apiKeyIsRequired: 'API Key 是必需的',
       leaveEmptyToKeep: '留空以保持当前密钥',
+      // New-API 管理接口（可选）
+      newAPIMgmt: {
+        title: 'New-API 管理接口（可选）',
+        hint: '仅 new-api 系站点使用；填了用于读取账户真实余额与分组倍率，留空不启用。',
+        token: '账户管理 API Key',
+        tokenPlaceholder: '留空不启用',
+        tokenSaved: '已保存，留空保持不变',
+        uid: 'UID',
+        uidPlaceholder: '例如 12345',
+        showToken: '显示令牌',
+        leaveEmptyToKeep: '留空不覆盖已保存的值'
+      },
       // Upstream type
       upstream: {
         baseUrl: '上游 Base URL',

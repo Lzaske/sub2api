@@ -415,7 +415,7 @@
                   <span
                     class="font-medium tabular-nums"
                     :class="row.balance_status === 'failed' || row.balance_status === 'stale' ? 'text-gray-500 dark:text-dark-400' : 'text-gray-900 dark:text-white'"
-                  >{{ row.unlimited ? unlimitedBalanceLabel(row) : '—' }}</span>
+                  >{{ row.unlimited ? t('admin.upstreamMonitor.wallet.unlimited') : '—' }}</span>
                 </div>
                 <p v-if="row.unlimited && row.usage?.used == null" class="text-xs tabular-nums text-gray-500 dark:text-dark-400">
                   {{ t('admin.upstreamMonitor.wallet.keyUnlimited') }}
@@ -432,7 +432,7 @@
                     class="font-medium tabular-nums"
                     :class="row.balance_status === 'failed' || row.balance_status === 'stale' ? 'text-gray-500 dark:text-dark-400' : 'text-gray-900 dark:text-white'"
                   >
-                    {{ row.balance === null ? (row.unlimited ? unlimitedBalanceLabel(row) : '—') : formatMoney(row.balance, row.unit) }}
+                    {{ row.balance === null ? (row.unlimited ? t('admin.upstreamMonitor.wallet.unlimited') : '—') : formatMoney(row.balance, row.unit) }}
                   </p>
                 </div>
                 <p v-if="row.unlimited && row.usage?.used == null" class="text-xs tabular-nums text-gray-500 dark:text-dark-400">
@@ -653,7 +653,7 @@
                 {{ formatMoney(selected.wallet_balance, selected.unit) }}
               </template>
               <template v-else>
-                {{ selected.balance === null ? (selected.unlimited ? unlimitedBalanceLabel(selected) : '—') : formatMoney(selected.balance, selected.unit) }}
+                {{ selected.balance === null ? (selected.unlimited ? t('admin.upstreamMonitor.wallet.unlimited') : '—') : formatMoney(selected.balance, selected.unit) }}
               </template>
             </p>
             <p v-if="selected.unlimited" class="mt-1 text-xs tabular-nums text-gray-500 dark:text-dark-400">
@@ -1033,17 +1033,8 @@ const columns = computed<Column[]>(() => [
 ])
 
 const moneySymbols: Record<string, string> = { USD: '$', CNY: '¥', EUR: '€', GBP: '£' }
-// unlimitedBalanceLabel 渲染「无限额度」行的余额列：new-api 的无限套餐没有
-// 有限余额，只有已用金额，所以显示「无限额度 · 已用 $X」而不是破折号。
-function unlimitedBalanceLabel(row: UpstreamMonitorAccount): string {
-  const used = row.usage?.used
-  const unit = row.usage?.unit || row.unit || 'USD'
-  if (used != null && Number.isFinite(used)) {
-    return t('admin.upstreamMonitor.wallet.unlimitedUsed', { amount: formatMoney(used, unit) })
-  }
-  return t('admin.upstreamMonitor.wallet.unlimited')
-}
-
+// 无限套餐的余额列只显示「无限额度」，不拼接已用金额（主人 m138/#928 要求）；
+// used 仍照旧写在快照里，供排查与 CSV 导出使用。
 function formatMoney(value: number, unit?: string): string {
   if (!Number.isFinite(value)) return '—'
   const normalized = String(unit || '').trim().toUpperCase()

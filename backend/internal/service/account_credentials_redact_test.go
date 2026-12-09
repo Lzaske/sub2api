@@ -84,7 +84,37 @@ func TestIsSensitiveCredentialKey(t *testing.T) {
 	require.True(t, IsSensitiveCredentialKey("refresh_token"))
 	require.True(t, IsSensitiveCredentialKey("api_key"))
 	require.True(t, IsSensitiveCredentialKey("private_key"))
+	require.True(t, IsSensitiveCredentialKey("newapi_mgmt_token"),
+		"new-api 管理令牌能读余额/分组倍率/令牌列表，必须按敏感键脱敏")
+	require.False(t, IsSensitiveCredentialKey("newapi_uid"), "UID 不是秘密，可随响应返回")
 	require.False(t, IsSensitiveCredentialKey("base_url"))
 	require.False(t, IsSensitiveCredentialKey(""))
 	require.False(t, IsSensitiveCredentialKey("model_mapping"))
+}
+
+// TestMergePreservingSensitiveCreds_KeepsNewAPIMgmtToken 守住前端「留空不清」
+// 的实际保证：脱敏后的全对象 PUT 不带 newapi_mgmt_token，合并时必须保留旧值，
+// 否则编辑账号的其它字段就会把已填的管理令牌抹掉。
+func TestMergePreservingSensitiveCreds_KeepsNewAPIMgmtToken(t *testing.T) {
+	existing := map[string]any{
+		"api_key":           "sk-inference",
+		"newapi_mgmt_token": "mgmt-secret",
+		"newapi_uid":        "6947",
+		"base_url":          "https://old",
+	}
+	// 前端编辑其它字段：脱敏响应里没有敏感键，spread 之后也不会带上。
+	incoming := map[string]any{
+		"base_url":   "https://new",
+		"newapi_uid": "6947",
+	}
+	out := MergePreservingSensitiveCreds(existing, incoming)
+	require.Equal(t, "mgmt-secret", out["newapi_mgmt_token"], "管理令牌必须保留")
+	require.Equal(t, "sk-inference", out["api_key"])
+	require.Equal(t, "https://new", out["base_url"])
+
+	// 显式旋转：incoming 提供了就要覆盖。
+	rotated := MergePreservingSensitiveCreds(existing, map[string]any{
+		"newapi_mgmt_token": "mgmt-new",
+	})
+	require.Equal(t, "mgmt-new", rotated["newapi_mgmt_token"])
 }

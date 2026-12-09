@@ -877,6 +877,32 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(
 		// 只有余额周期到期：原样保留上一份倍率结果与它的截止时间。
 		snapshot = reuseUpstreamBillingProbeSnapshot(previous)
 		rateNext = previous.RateNextProbeAt
+	} else if _, _, mgmtOK := upstreamNewAPIMgmtCredentials(account); mgmtOK {
+		// new-api 站点（账号上填了账户管理凭据）的「上游声明倍率」是渠道所属
+		// 分组的 ratio（口径 A），不走 /v1/sub2api/billing：这也省掉每轮对
+		// new-api 白打一次必然 404 的模型倍率端点。
+		//
+		// 这条路径只读、只展示：不写回 accounts.rate_multiplier，也不触发
+		// upstream_billing_rate_sync_enabled 的自动写回。
+		rateAttempted = true
+		data, codes, statusCode, rateErr := s.fetchNewAPIUpstreamGroupRate(ctx, account, now)
+		if errors.Is(rateErr, ErrUpstreamBillingProbeIdentityChanged) {
+			return nil, rateErr
+		}
+		if rateErr != nil {
+			reason := upstreamNewAPIRateUnavailableReason
+			if detail := strings.TrimSpace(codes); detail != "" {
+				reason += " (" + detail + ")"
+			}
+			snapshot = upstreamNewAPIRateUnavailableSnapshot(previous, rateIntervalMinutes, now, statusCode, reason)
+		} else {
+			snapshot = newAPIUpstreamGroupRateSnapshot(data, rateIntervalMinutes, now)
+			rateProbedOK = true
+		}
+		// 倍率段只是可选元数据：取不到时也不能让余额段停摆（余额用的是账号
+		// 自己的 Key），所以显式当作「可继续跟随」。
+		rateReply.status = http.StatusOK
+		rateNext = probeTimePtr(snapshot.NextProbeAt)
 	} else {
 		rateAttempted = true
 		groupSync, _ := account.Extra[UpstreamBillingGroupSyncEnabledExtraKey].(bool)

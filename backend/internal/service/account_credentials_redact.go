@@ -7,6 +7,9 @@ var SensitiveCredentialKeys = []string{
 	"access_token", "refresh_token", "id_token", "agent_private_key",
 	// API Key 类
 	"api_key", "session_key", "cookie",
+	// new-api 账户管理令牌：能读取该账户真实余额、分组倍率与令牌列表，
+	// 权限远高于普通推理 Key，必须与 api_key 同级脱敏。
+	"newapi_mgmt_token",
 	// Grok Web SSO / password (must never persist or echo after Build OAuth)
 	"password", "sso_token", "sso", "sso-rw", "clearTextPassword",
 	// 云服务凭据

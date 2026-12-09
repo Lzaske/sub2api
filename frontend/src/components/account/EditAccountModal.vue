@@ -277,6 +277,54 @@
           <p class="input-hint">{{ t('admin.accounts.leaveEmptyToKeep') }}</p>
         </div>
 
+        <!-- New-API 管理接口（可选）：只用于读取账户余额与分组倍率，留空不启用 -->
+        <div class="border-t border-gray-200 pt-4 dark:border-dark-600">
+          <button
+            type="button"
+            class="flex w-full items-center justify-between text-left"
+            :aria-expanded="showNewAPIMgmt"
+            @click="showNewAPIMgmt = !showNewAPIMgmt"
+          >
+            <span class="input-label mb-0">{{ t('admin.accounts.newAPIMgmt.title') }}</span>
+            <Icon :name="showNewAPIMgmt ? 'chevronUp' : 'chevronDown'" size="sm" :stroke-width="2" />
+          </button>
+          <p class="input-hint mt-1">{{ t('admin.accounts.newAPIMgmt.hint') }}</p>
+          <div v-if="showNewAPIMgmt" class="mt-3 space-y-3">
+            <div class="grid gap-4 sm:grid-cols-2">
+              <div>
+                <label class="input-label">{{ t('admin.accounts.newAPIMgmt.token') }}</label>
+                <input
+                  v-model="editNewAPIMgmtToken"
+                  :type="showNewAPIMgmtToken ? 'text' : 'password'"
+                  class="input font-mono"
+                  autocomplete="new-password"
+                  data-1p-ignore
+                  data-lpignore="true"
+                  data-bwignore="true"
+                  :placeholder="hasSavedNewAPIMgmtToken
+                    ? t('admin.accounts.newAPIMgmt.tokenSaved')
+                    : t('admin.accounts.newAPIMgmt.tokenPlaceholder')"
+                />
+              </div>
+              <div>
+                <label class="input-label">{{ t('admin.accounts.newAPIMgmt.uid') }}</label>
+                <input
+                  v-model="editNewAPIMgmtUID"
+                  type="text"
+                  inputmode="numeric"
+                  class="input font-mono"
+                  :placeholder="t('admin.accounts.newAPIMgmt.uidPlaceholder')"
+                />
+              </div>
+            </div>
+            <label class="flex items-center gap-2 text-xs text-gray-500 dark:text-gray-400">
+              <input v-model="showNewAPIMgmtToken" type="checkbox" class="h-4 w-4 rounded border-gray-300 text-primary-600" />
+              {{ t('admin.accounts.newAPIMgmt.showToken') }}
+            </label>
+            <p class="input-hint">{{ t('admin.accounts.newAPIMgmt.leaveEmptyToKeep') }}</p>
+          </div>
+        </div>
+
         <!-- Model Restriction Section (不适用于 Antigravity) -->
         <div
           v-if="account.platform !== 'antigravity'"
@@ -3727,6 +3775,20 @@ const submitting = ref(false)
 const editBaseUrl = ref('https://api.anthropic.com')
 const editApiKey = ref('')
 
+// ── New-API 管理接口（可选）────────────────────────────────────────────────
+// 新的 API 站点用这两个值读取账户真实余额与分组倍率（m50-04 后端口径）。
+// token 不回显：只显示「已保存」，留空保存时不会覆盖已有值。
+const showNewAPIMgmt = ref(false)
+const showNewAPIMgmtToken = ref(false)
+const editNewAPIMgmtToken = ref('')
+const editNewAPIMgmtUID = ref('')
+const hasSavedNewAPIMgmtToken = computed(() =>
+  // 管理令牌已按敏感键脱敏，不会随 credentials 返回；存在性只读 credentials_status。
+  // 回退读旧值只为了兼容后端未升级的旧响应（那时会明文返回，不是本线现状）。
+  Boolean(props.account?.credentials_status?.has_newapi_mgmt_token)
+  || Boolean(((props.account?.credentials as Record<string, unknown> | undefined)?.newapi_mgmt_token))
+)
+
 // ── 国产供应商（Kimi / Zhipu / DeepSeek）account_mode / api_protocol 编辑 ──
 // account_mode 决定额度/余额监控路径，api_protocol 决定转发端点与格式；
 // 二者均可修正（早期创建的账号可能存错默认值），切换时重置 base_url 预置。
@@ -5171,6 +5233,13 @@ const syncFormFromAccount = (newAccount: Account | null) => {
     selectedErrorCodes.value = []
   }
   editApiKey.value = ''
+  // New-API 管理接口：token 每次清空（不回显），UID 预填已保存值便于核对。
+  editNewAPIMgmtToken.value = ''
+  editNewAPIMgmtUID.value = String(
+    (props.account?.credentials as Record<string, unknown> | undefined)?.newapi_uid ?? ''
+  ).trim()
+  showNewAPIMgmt.value = false
+  showNewAPIMgmtToken.value = false
   savedBillingBaseUrl.value = billingBaseUrl.value
 }
 
@@ -6589,6 +6658,21 @@ const handleSubmit = async () => {
         delete newExtra.upstream_request_id_header
       }
       updatePayload.extra = newExtra
+    }
+
+    // New-API 管理接口（可选）：两个都填才生效。留空一律不改动已保存的值，
+    // 因此编辑其它字段时不会把已有 token 冲掉；要停用只能显式清空该键。
+    const nextMgmtToken = editNewAPIMgmtToken.value.trim()
+    const nextMgmtUID = editNewAPIMgmtUID.value.trim()
+    if (nextMgmtToken || nextMgmtUID) {
+      const baseCredentials: Record<string, unknown> =
+        (updatePayload.credentials as Record<string, unknown> | undefined)
+        ?? (props.account.credentials as Record<string, unknown> | undefined)
+        ?? {}
+      const nextCredentials: Record<string, unknown> = { ...baseCredentials }
+      if (nextMgmtToken) nextCredentials.newapi_mgmt_token = nextMgmtToken
+      if (nextMgmtUID) nextCredentials.newapi_uid = nextMgmtUID
+      updatePayload.credentials = nextCredentials
     }
 
     const canContinue = await ensureAntigravityMixedChannelConfirmed(async () => {

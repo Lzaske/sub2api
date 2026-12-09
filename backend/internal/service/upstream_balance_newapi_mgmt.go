@@ -54,6 +54,9 @@ type upstreamNewAPIMgmtUserResponse struct {
 		Username  *string  `json:"username"`
 		Quota     *float64 `json:"quota"`
 		UsedQuota *float64 `json:"used_quota"`
+		// Group 是该令牌所属分组名；m50-05 用它到 /api/user/self/groups 查
+		// 分组 ratio。余额解析不需要它，缺失时不影响余额。
+		Group *string `json:"group"`
 	} `json:"data"`
 }
 

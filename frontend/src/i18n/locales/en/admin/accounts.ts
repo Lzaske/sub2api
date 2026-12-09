@@ -1260,6 +1260,18 @@ export default {
       bedrockApiKeyLeaveEmpty: 'Leave empty to keep current key',
       apiKeyIsRequired: 'API Key is required',
       leaveEmptyToKeep: 'Leave empty to keep current key',
+      // New-API management API (optional)
+      newAPIMgmt: {
+        title: 'New-API management API (optional)',
+        hint: 'Only for new-api sites. Used to read the account\'s real balance and group rate; leave blank to keep it off.',
+        token: 'Account management API key',
+        tokenPlaceholder: 'Leave blank to keep it off',
+        tokenSaved: 'Saved; leave blank to keep it',
+        uid: 'UID',
+        uidPlaceholder: 'e.g. 12345',
+        showToken: 'Show token',
+        leaveEmptyToKeep: 'Leave blank to keep the saved value'
+      },
       // Upstream type
       upstream: {
         baseUrl: 'Upstream Base URL',
