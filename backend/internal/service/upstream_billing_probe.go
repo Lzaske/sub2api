@@ -43,6 +43,7 @@ const (
 	upstreamBillingProbeCycleInterval          = time.Minute
 	upstreamBillingProbeRequestTimeout         = 10 * time.Second
 	upstreamBillingProbeMaxBodyBytes           = 64 * 1024
+	upstreamBillingProbeEndpointPath           = "/v1/sub2api/billing"
 	upstreamBillingProbeMaxPerCycle            = 20
 	upstreamBillingProbeConcurrency            = 4
 	upstreamBillingProbeMaxDelay               = 24 * time.Hour
@@ -694,6 +695,23 @@ type upstreamBillingReply struct {
 
 var errBillingUnsupported = errors.New("unsupported")
 
+// upstreamBillingEndpointUnsupportedError 记录被上游拒绝的具体端点与状态码，
+// 让 last_error 从一句无信息的 "unsupported" 变成可定位的 "404 GET /v1/sub2api/billing"。
+// 它仍通过 Is 命中 errBillingUnsupported，因此 status 与退避周期保持原语义。
+type upstreamBillingEndpointUnsupportedError struct {
+	statusCode int
+	method     string
+	path       string
+}
+
+func (e *upstreamBillingEndpointUnsupportedError) Error() string {
+	return fmt.Sprintf("%d %s %s", e.statusCode, e.method, e.path)
+}
+
+func (e *upstreamBillingEndpointUnsupportedError) Is(target error) bool {
+	return target == errBillingUnsupported
+}
+
 func (s *UpstreamBillingProbeService) fetchBilling(ctx context.Context, account *Account, includeGroup bool, now time.Time) (upstreamBillingReply, error) {
 	var result upstreamBillingReply
 	if s.accountTestService == nil || s.accountTestService.httpUpstream == nil {
@@ -735,7 +753,7 @@ func (s *UpstreamBillingProbeService) fetchBilling(ctx context.Context, account 
 		}
 		proxyURL = account.Proxy.URL()
 	}
-	probeURL := buildOpenAIEndpointURL(normalizedBaseURL, "/v1/sub2api/billing")
+	probeURL := buildOpenAIEndpointURL(normalizedBaseURL, upstreamBillingProbeEndpointPath)
 	probeCtx, cancel := context.WithTimeout(ctx, upstreamBillingProbeRequestTimeout)
 	defer cancel()
 	req, err := http.NewRequestWithContext(probeCtx, http.MethodGet, probeURL, nil)
@@ -779,7 +797,11 @@ func (s *UpstreamBillingProbeService) fetchBilling(ctx context.Context, account 
 		return result, errors.New("response_too_large")
 	}
 	if resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed {
-		return result, errBillingUnsupported
+		return result, &upstreamBillingEndpointUnsupportedError{
+			statusCode: resp.StatusCode,
+			method:     http.MethodGet,
+			path:       upstreamBillingProbeEndpointPath,
+		}
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		return result, errors.New("http_error")
@@ -913,9 +935,15 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(
 		}
 		rateReply = reply
 		if err != nil {
-			snapshot = upstreamBillingProbeFailureSnapshot(previous, rateIntervalMinutes, now, reply.status, err.Error(), reply.retryAfter)
+			reason := err.Error()
+			// 站点已确认是 new-api 且账号没填管理凭据时，回落端点必然 404：
+			// 把缺凭据与端点一起写进 last_error，避免又只剩一句 unsupported。
+			if errors.Is(err, errBillingUnsupported) && previous != nil && previous.UpstreamKind == upstreamKindNewAPI {
+				reason = "missing newapi_mgmt_token/newapi_uid; " + reason
+			}
+			snapshot = upstreamBillingProbeFailureSnapshot(previous, rateIntervalMinutes, now, reply.status, reason, reply.retryAfter, errors.Is(err, errBillingUnsupported))
 		} else if data, parseErr := parseUpstreamBillingProbeResponse(reply.body); parseErr != nil {
-			snapshot = upstreamBillingProbeFailureSnapshot(previous, rateIntervalMinutes, now, reply.status, "invalid_response", reply.retryAfter)
+			snapshot = upstreamBillingProbeFailureSnapshot(previous, rateIntervalMinutes, now, reply.status, "invalid_response", reply.retryAfter, false)
 		} else {
 			snapshot = &UpstreamBillingProbeSnapshot{
 				Status:        UpstreamBillingProbeStatusOK,
@@ -996,11 +1024,17 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(
 		}
 		snapshot.Balance = balance
 		// 余额已经明确是「无限额度套餐」时，外层不要停在 unsupported 的模糊
-		// 文本上；倍率端点不支持的事实不变，但排障串要写清真正原因。
+		// 文本上；倍率端点不支持的事实不变，把余额语义补到同一条排障串上。
+		// 判定按 status（不再比较字面量），且不覆盖倍率段写下的真因
+		// （例如 404 GET /v1/sub2api/billing）。
 		if balance.Status == UpstreamBillingProbeStatusUnlimited &&
-			snapshot.Status == UpstreamBillingProbeStatusUnsupported &&
-			snapshot.LastError == "unsupported" {
-			snapshot.LastError = "unlimited plan: hard_limit sentinel"
+			snapshot.Status == UpstreamBillingProbeStatusUnsupported {
+			switch snapshot.LastError {
+			case "", "unsupported":
+				snapshot.LastError = "unlimited plan: hard_limit sentinel"
+			default:
+				snapshot.LastError += "; unlimited plan: hard_limit sentinel"
+			}
 		}
 		balanceNext = balance.NextProbeAt
 	} else {
@@ -1125,6 +1159,7 @@ func upstreamBillingProbeFailureSnapshot(
 	statusCode int,
 	reason string,
 	retryAfterDuration time.Duration,
+	unsupported bool,
 ) *UpstreamBillingProbeSnapshot {
 	failureCount := 1
 	if previous != nil {
@@ -1132,7 +1167,7 @@ func upstreamBillingProbeFailureSnapshot(
 	}
 	status := UpstreamBillingProbeStatusFailed
 	delay := nextProbeDelay(intervalMinutes, retryAfterDuration)
-	if reason == "unsupported" {
+	if unsupported {
 		status = UpstreamBillingProbeStatusUnsupported
 		delay = unsupportedProbeDelay(intervalMinutes, retryAfterDuration)
 	}

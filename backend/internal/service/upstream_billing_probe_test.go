@@ -857,6 +857,8 @@ func TestUpstreamBillingProbeUnsupportedBackoffDefersRunnerButNotManualProbe(t *
 	first := decodeUpstreamBillingProbeSnapshot(account.Extra)
 	require.NotNil(t, first)
 	require.Equal(t, UpstreamBillingProbeStatusUnsupported, first.Status)
+	// 官方域不发请求那条保持纯 unsupported，不套端点格式（0.2.42 C2）。
+	require.Equal(t, "unsupported", first.LastError)
 	require.Equal(t, start, first.LastAttemptAt)
 	require.False(t, first.NextProbeAt.Before(start.Add(192*time.Minute)))
 	require.Zero(t, upstream.calls.Load())
@@ -929,7 +931,7 @@ func TestUpstreamBillingProbeUnsupportedAndAccountToggle(t *testing.T) {
 	snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
 	require.NoError(t, err)
 	require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status)
-	require.Equal(t, "unsupported", snapshot.LastError)
+	require.Equal(t, "404 GET /v1/sub2api/billing", snapshot.LastError)
 	// unsupported 走加长退避：默认 30 分钟 interval ⇒ (24~36) * 8 分钟。
 	require.False(t, snapshot.NextProbeAt.Before(fixedNow.Add(192*time.Minute)))
 	require.False(t, snapshot.NextProbeAt.After(fixedNow.Add(288*time.Minute)))
@@ -947,6 +949,41 @@ func TestUpstreamBillingProbeUnsupportedAndAccountToggle(t *testing.T) {
 	repo.accounts[invalid.ID] = invalid
 	err = svc.SetAccountEnabled(context.Background(), invalid.ID, true)
 	require.True(t, errors.Is(err, ErrUpstreamBillingProbeAccountInvalid))
+}
+
+// 站点已被识别为 new-api、但账号没填管理凭据时，回落端点必然 404：
+// last_error 要同时说出「缺哪两个键」和「哪个端点 404」，不能只剩 unsupported。
+func TestUpstreamBillingProbeUnsupportedReasonNamesMissingMgmtCredentials(t *testing.T) {
+	account := &Account{
+		ID:          22,
+		Platform:    PlatformOpenAI,
+		Type:        AccountTypeAPIKey,
+		Status:      StatusActive,
+		Concurrency: 1,
+		Credentials: map[string]any{"api_key": "sk-test", "base_url": "https://relay.example"},
+		Extra: map[string]any{
+			UpstreamBillingProbeEnabledExtraKey: true,
+			UpstreamBillingProbeExtraKey: &UpstreamBillingProbeSnapshot{
+				Status:       UpstreamBillingProbeStatusOK,
+				UpstreamKind: upstreamKindNewAPI,
+			},
+		},
+	}
+	repo := &upstreamBillingProbeAccountRepo{accounts: map[int64]*Account{account.ID: account}}
+	upstream := &httpUpstreamRecorder{resp: &http.Response{
+		StatusCode: http.StatusNotFound,
+		Header:     http.Header{},
+		Body:       io.NopCloser(strings.NewReader("not found")),
+	}}
+	svc := newUpstreamBillingProbeTestService(repo, upstream, &upstreamBillingProbeSettingRepo{})
+	svc.now = func() time.Time { return time.Date(2026, time.July, 13, 2, 0, 0, 0, time.UTC) }
+
+	snapshot, err := svc.ProbeAccount(context.Background(), account.ID)
+	require.NoError(t, err)
+	require.Equal(t, UpstreamBillingProbeStatusUnsupported, snapshot.Status)
+	require.Contains(t, snapshot.LastError, "missing newapi_mgmt_token/newapi_uid")
+	require.Contains(t, snapshot.LastError, "404 GET /v1/sub2api/billing")
+	require.Equal(t, upstreamKindNewAPI, snapshot.UpstreamKind)
 }
 
 func TestUpstreamBillingProbeRunnerIsBoundedAndManualProbeIgnoresSwitches(t *testing.T) {

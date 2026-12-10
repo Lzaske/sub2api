@@ -141,7 +141,7 @@
             <span
               v-if="item.upstream_kind === 'newapi' && item.wallet_balance != null"
               class="tabular-nums text-gray-500 dark:text-dark-400"
-            >{{ formatMoney(item.wallet_balance, item.unit) }}</span>
+            >{{ formatMoney(item.wallet_balance, item.unit) }}<template v-if="item.unlimited"> ({{ t('admin.upstreamMonitor.wallet.keyUnlimited') }})</template></span>
             <span v-else-if="item.balance !== null" class="tabular-nums text-gray-500 dark:text-dark-400">
               {{ formatMoney(item.balance, item.unit) }}<template v-if="item.unlimited"> ({{ t('admin.upstreamMonitor.wallet.unlimited') }})</template>
             </span>

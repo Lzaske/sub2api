@@ -333,7 +333,7 @@ func TestUpstreamBillingProbeFailureSnapshotRecordsRateDeadline(t *testing.T) {
 		ReceivedAt:   probeTimePtr(now.Add(-time.Hour)),
 		FailureCount: 1,
 	}
-	snapshot := upstreamBillingProbeFailureSnapshot(previous, 30, now, http.StatusUnauthorized, "invalid_key", 0)
+	snapshot := upstreamBillingProbeFailureSnapshot(previous, 30, now, http.StatusUnauthorized, "invalid_key", 0, false)
 	require.Equal(t, UpstreamBillingProbeStatusFailed, snapshot.Status)
 	require.Equal(t, 2, snapshot.FailureCount)
 	require.NotNil(t, snapshot.RateNextProbeAt, "failed rate probe still owns a deadline")
