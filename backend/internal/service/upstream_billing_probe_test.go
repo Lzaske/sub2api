@@ -1445,3 +1445,34 @@ func TestUpstreamBillingGroupInfoNeverReturnsTextPostgresRejects(t *testing.T) {
 	got := upstreamBillingGroupInfo([]byte(`{"group_name":"  标准组 🚀 ","group_description":"支持推理模型\r\n第二行"}`))
 	require.Equal(t, BillingGroupInfo{Name: "标准组 🚀", Description: "支持推理模型\r\n第二行"}, got)
 }
+
+// 倍率段处于 unsupported 退避、余额段先到期时会复用上一份快照里的 LastError，
+// 同一句「无限额度套餐」后缀会被反复处理。这里锁住幂等：连跑多轮也只留一份。
+func TestWithUnlimitedPlanNoteIsIdempotent(t *testing.T) {
+	const note = upstreamBillingUnlimitedPlanNote
+	cases := []struct {
+		name string
+		in   string
+		want string
+	}{
+		{"空串直接换成后缀", "", note},
+		{"纯 unsupported 换成后缀", "unsupported", note},
+		{"记住端点真因并只追加一次", "404 GET /v1/sub2api/billing", "404 GET /v1/sub2api/billing; " + note},
+		{"已有后缀不再追加", "404 GET /v1/sub2api/billing; " + note, "404 GET /v1/sub2api/billing; " + note},
+		{"缺凭据前缀与真因都保留", "missing newapi_mgmt_token/newapi_uid; 404 GET /v1/sub2api/billing",
+			"missing newapi_mgmt_token/newapi_uid; 404 GET /v1/sub2api/billing; " + note},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			require.Equal(t, tc.want, withUnlimitedPlanNote(tc.in))
+		})
+	}
+
+	// 模拟同一个账号连续 5 轮「倍率未到期 + 余额复探」：后缀数量必须恒为 1。
+	got := "404 GET /v1/sub2api/billing"
+	for i := 0; i < 5; i++ {
+		got = withUnlimitedPlanNote(got)
+	}
+	require.Equal(t, "404 GET /v1/sub2api/billing; "+note, got)
+	require.Equal(t, 1, strings.Count(got, note))
+}

@@ -712,6 +712,21 @@ func (e *upstreamBillingEndpointUnsupportedError) Is(target error) bool {
 	return target == errBillingUnsupported
 }
 
+const upstreamBillingUnlimitedPlanNote = "unlimited plan: hard_limit sentinel"
+
+// withUnlimitedPlanNote 把「余额段判定为无限额度套餐」这一事实补到 last_error 上。
+// 倍率段处于 unsupported 退避（8× 周期）而余额段周期更短时，每轮会复用上一份
+// 快照里的 LastError 再走一次这个函数，因此重复写入必须幂等，不能一轮追一份。
+func withUnlimitedPlanNote(lastError string) string {
+	if lastError == "" || lastError == errBillingUnsupported.Error() {
+		return upstreamBillingUnlimitedPlanNote
+	}
+	if strings.Contains(lastError, upstreamBillingUnlimitedPlanNote) {
+		return lastError
+	}
+	return lastError + "; " + upstreamBillingUnlimitedPlanNote
+}
+
 func (s *UpstreamBillingProbeService) fetchBilling(ctx context.Context, account *Account, includeGroup bool, now time.Time) (upstreamBillingReply, error) {
 	var result upstreamBillingReply
 	if s.accountTestService == nil || s.accountTestService.httpUpstream == nil {
@@ -1029,12 +1044,9 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(
 		// （例如 404 GET /v1/sub2api/billing）。
 		if balance.Status == UpstreamBillingProbeStatusUnlimited &&
 			snapshot.Status == UpstreamBillingProbeStatusUnsupported {
-			switch snapshot.LastError {
-			case "", "unsupported":
-				snapshot.LastError = "unlimited plan: hard_limit sentinel"
-			default:
-				snapshot.LastError += "; unlimited plan: hard_limit sentinel"
-			}
+			// 倍率段在 unsupported 退避里还没到期时，余额段会按更短的周期单独唤醒并
+			// 复用上一份快照里的 LastError；所以这句后缀必须幂等，不能每轮再追一份。
+			snapshot.LastError = withUnlimitedPlanNote(snapshot.LastError)
 		}
 		balanceNext = balance.NextProbeAt
 	} else {
