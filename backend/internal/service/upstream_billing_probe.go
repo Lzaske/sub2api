@@ -100,6 +100,17 @@ const (
 	UpstreamBillingProbeStatusUnlimited   = "unlimited"
 	UpstreamBillingProbeStatusUnsupported = "unsupported"
 	UpstreamBillingProbeStatusFailed      = "failed"
+	// Exhausted 表示探测本身成功、读到了明确的剩余金额、而这个金额 <= 0
+	// （余额为 0 或已经欠费透支）。它既不是 ok 也不是 unsupported：上游好好地
+	// 回答了「你还剩多少钱」，只是答案是「没了」或「负数」。
+	UpstreamBillingProbeStatusExhausted = "exhausted"
+	// Unknown 表示探测没能给出任何可以当余额用的数字，典型是只读到 new-api 的
+	// 1e8 不限额哨兵、其它信号一个都读不到。它绝不触发停调：哨兵不是余额，
+	// 猜错就会把还有钱的账号停掉。
+	UpstreamBillingProbeStatusUnknown = "unknown"
+	// Disabled 表示这个账号没有开启自动探测，压根没有余额可读。它与 unknown
+	// （开了探测但还没读到）必须能分开：前者不需要排障，后者需要。
+	UpstreamBillingProbeStatusDisabled = "disabled"
 )
 
 // UpstreamBillingProbeSettings controls the periodic probe runner.
@@ -111,6 +122,40 @@ type UpstreamBillingProbeSettings struct {
 	Enabled                bool `json:"enabled"`
 	IntervalMinutes        int  `json:"interval_minutes"`
 	BalanceIntervalMinutes int  `json:"balance_interval_minutes,omitempty"`
+	// StopOnZeroBalance 开启「余额探到 <= StopBelowUSD 就自动停调该账号」。
+	// 用指针是因为旧库里没有这个键：缺失必须回落到默认 true，而不是 Go 的
+	// 零值 false——否则升级瞬间自动停调会被静默关掉，主人以为开了其实没开。
+	// 显式写 false 才是真的关掉。
+	StopOnZeroBalance *bool `json:"stop_on_zero_balance,omitempty"`
+	// StopBelowUSD 是停调阈值（美元）。余额 <= 它就停调，因此 0 同时覆盖
+	// 「余额为 0」与「余额为负（欠费）」两种情况。默认 0。
+	StopBelowUSD *float64 `json:"stop_below_usd,omitempty"`
+}
+
+// upstreamBalanceAutoSuspendReason 是本功能写进
+// upstream_monitor_state.auto_suspended_reason 的唯一取值。只有带这个标记的
+// 账号才会被自动恢复；其它任何原因（包括管理员手动停用）都不会被本功能碰。
+const upstreamBalanceAutoSuspendReason = "balance_zero"
+
+// defaultUpstreamBalanceStopBelowUSD 是默认停调阈值：余额 <= 0（含负数/欠费）。
+const defaultUpstreamBalanceStopBelowUSD = 0.0
+
+func upstreamBalanceStopOnZeroEnabled(settings *UpstreamBillingProbeSettings) bool {
+	if settings == nil || settings.StopOnZeroBalance == nil {
+		return true
+	}
+	return *settings.StopOnZeroBalance
+}
+
+func upstreamBalanceStopBelowUSD(settings *UpstreamBillingProbeSettings) float64 {
+	if settings == nil || settings.StopBelowUSD == nil {
+		return defaultUpstreamBalanceStopBelowUSD
+	}
+	value := *settings.StopBelowUSD
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return defaultUpstreamBalanceStopBelowUSD
+	}
+	return value
 }
 
 // UpstreamBillingProbeSnapshot is persisted in accounts.extra. Data is kept as
@@ -216,7 +261,21 @@ func (s *SettingService) GetUpstreamBillingProbeSettings(ctx context.Context) (*
 	if strings.TrimSpace(value) == "" {
 		return defaults, nil
 	}
-	settings := UpstreamBillingProbeSettings{Enabled: defaults.Enabled}
+	// 先把默认值填满再反序列化：旧库只存了 interval_minutes，缺失的
+	// stop_on_zero_balance 必须回落到 true（而不是 Go 零值 false），
+	// stop_below_usd 回落到 0。升级后行为因此与「显式写了默认值」一致。
+	//
+	// 指针字段必须各拿一份新值：直接浅拷贝会让 settings 与 defaults 共用同一个
+	// bool / float64，调用方稍后改写就会连带改掉「默认值」。
+	settings := *defaults
+	if defaults.StopOnZeroBalance != nil {
+		enabled := *defaults.StopOnZeroBalance
+		settings.StopOnZeroBalance = &enabled
+	}
+	if defaults.StopBelowUSD != nil {
+		threshold := *defaults.StopBelowUSD
+		settings.StopBelowUSD = &threshold
+	}
 	if err := json.Unmarshal([]byte(value), &settings); err != nil {
 		return nil, fmt.Errorf("parse upstream billing probe settings: %w", err)
 	}
@@ -253,6 +312,17 @@ func (s *SettingService) SetUpstreamBillingProbeSettings(ctx context.Context, se
 			fmt.Sprintf("balance_interval_minutes must be between %d and %d", upstreamBillingProbeMinIntervalMinutes, upstreamBillingProbeMaxIntervalMinutes),
 		)
 	}
+	// 阈值必须是有限数：NaN / ±Inf 会让「<= 阈值」永远为假或永远为真，
+	// 等于悄悄改掉停调语义，直接拒。
+	if settings.StopBelowUSD != nil {
+		value := *settings.StopBelowUSD
+		if math.IsNaN(value) || math.IsInf(value, 0) {
+			return infraerrors.BadRequest(
+				"INVALID_UPSTREAM_BILLING_PROBE_STOP_BELOW",
+				"stop_below_usd must be a finite number",
+			)
+		}
+	}
 	normalizeUpstreamBillingProbeSettings(settings)
 	data, err := json.Marshal(settings)
 	if err != nil {
@@ -262,10 +332,14 @@ func (s *SettingService) SetUpstreamBillingProbeSettings(ctx context.Context, se
 }
 
 func defaultUpstreamBillingProbeSettings() *UpstreamBillingProbeSettings {
+	stopOnZero := true
+	stopBelow := defaultUpstreamBalanceStopBelowUSD
 	return &UpstreamBillingProbeSettings{
 		Enabled:                true,
 		IntervalMinutes:        upstreamBillingProbeDefaultIntervalMinutes,
 		BalanceIntervalMinutes: upstreamBillingProbeDefaultIntervalMinutes,
+		StopOnZeroBalance:      &stopOnZero,
+		StopBelowUSD:           &stopBelow,
 	}
 }
 
@@ -320,6 +394,10 @@ type UpstreamBillingProbeService struct {
 	lockCache    LeaderLockCache
 	db           *sql.DB
 	instanceID   string
+	// autoSuspendStore 是「余额为 0 自动停调」标记的读写口。生产环境留空，由
+	// upstreamBalanceAutoSuspendStoreFor 依 db 构造 SQL 实现；单测里可以换成
+	// 内存实现。db 为空且没有注入时，整个功能不动作（见该函数的说明）。
+	autoSuspendStore upstreamBalanceAutoSuspendStore
 }
 
 type upstreamBillingProbeSnapshotWriter interface {
@@ -1005,8 +1083,13 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(
 		// 余额，避免既有手动探测路径一次多发一个上游请求。
 		balanceDue = false
 	}
+	// 倍率请求已因传输失败或 401/403/429 被拒；不再拿同一个 Key 打第二个端点。
+	//
+	// 配了管理凭据的账号走的是上面的 mgmt 倍率分支，rateReply.status 恒为 200，
+	// 不会被这里拦下——倍率被拒不影响余额段。「Key 被拒但管理令牌还能用」由
+	// fallbackBalanceNewAPI 内部处理：那里只试一次管理接口，不重试、不换端点，
+	// 避免在退避窗口里打出重试风暴。
 	if rateAttempted && !upstreamBalanceProbeFollowRate(rateReply.status) {
-		// 倍率请求已因传输失败或 401/403/429 被拒；不再拿同一个 Key 打第二个端点。
 		balanceDue = false
 	}
 	var previousBalance *UpstreamBalanceSnapshot
@@ -1016,6 +1099,9 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(
 	var (
 		balanceNext     *time.Time
 		balanceProbedOK bool
+		// probedBalance 只在本轮真正读到余额时非空；停调判定只用它，绝不用
+		// 上一轮遗留的 previousBalance（那是过期读数，拿它停调等于凭旧数据封号）。
+		probedBalance *UpstreamBalanceSnapshot
 	)
 	if balanceDue {
 		reply, err := s.fetchBalance(ctx, account, now)
@@ -1023,19 +1109,45 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(
 			return nil, err
 		}
 		balance := upstreamBalanceSnapshotFromResult(reply, previousBalance, balanceIntervalMinutes, now)
-		if (balance.Status == UpstreamBillingProbeStatusOK || balance.Status == UpstreamBillingProbeStatusUnlimited) && reply.kind != "" {
-			// 只有真正读到余额时才记录站点类型：失败快照沿用上一轮的类型，
-			// 免得一次网络抖动就把已识别的 new-api 站点显示成未识别。
-			snapshot.UpstreamKind = reply.kind
+		if reply.kind != "" {
+			switch balance.Status {
+			case UpstreamBillingProbeStatusOK, UpstreamBillingProbeStatusUnlimited,
+				UpstreamBillingProbeStatusExhausted, UpstreamBillingProbeStatusUnknown:
+				// 只有真正拿到上游答复时才记录站点类型：失败快照沿用上一轮的类型，
+				// 免得一次网络抖动就把已识别的 new-api 站点显示成未识别。
+				// exhausted / unknown 同样是上游真的回答了（一个说「没钱了」，一个
+				// 只给了哨兵），站点类型照常记下，排障时才认得出这是 new-api。
+				snapshot.UpstreamKind = reply.kind
+			}
 		}
 		switch balance.Status {
-		case UpstreamBillingProbeStatusOK, UpstreamBillingProbeStatusUnlimited:
+		case UpstreamBillingProbeStatusOK, UpstreamBillingProbeStatusUnlimited,
+			UpstreamBillingProbeStatusExhausted, UpstreamBillingProbeStatusUnknown:
+			// 这四种都是「探测本身成功」：按正常周期重探。unknown 也按正常周期——
+			// 哨兵读不到别的信号不代表上游坏了，缩短周期只会白打上游。
 			balance.NextProbeAt = probeTimePtr(now.Add(nextProbeDelay(balanceIntervalMinutes, 0)))
 			balanceProbedOK = true
 		case UpstreamBillingProbeStatusUnsupported:
 			balance.NextProbeAt = probeTimePtr(now.Add(unsupportedProbeDelay(balanceIntervalMinutes, reply.retryAfter)))
 		default:
 			balance.NextProbeAt = probeTimePtr(now.Add(upstreamBalanceFailureDelay(balance.HTTPStatus, balanceIntervalMinutes, reply.retryAfter)))
+		}
+		// 留痕：快照自己说清「余额读到了多少、因此被停调」或「只读到哨兵、需要人工
+		// 确认」，不点开详情也能看出这个账号为什么不在调度里。
+		switch balance.Status {
+		case UpstreamBillingProbeStatusExhausted:
+			if remaining, ok := upstreamBalanceExplicitRemaining(balance.Data); ok {
+				balance.LastError = upstreamBalanceExhaustedNote(remaining)
+			}
+		case UpstreamBillingProbeStatusUnknown:
+			// 只在还没有别的说明时补这句哨兵提示：unknown 也可能是「管理令牌缺
+			// scope」这类读不到数字的失败（那时 last_error 已经带着可执行提示，
+			// 数据可能是上一轮遗留的，不能拿它盖掉真正的线索）。
+			if balance.LastError == "" {
+				if suspected, _ := balance.Data["suspected_sentinel"].(bool); suspected {
+					balance.LastError = upstreamBalanceSuspectedSentinelNote()
+				}
+			}
 		}
 		snapshot.Balance = balance
 		// 余额已经明确是「无限额度套餐」时，外层不要停在 unsupported 的模糊
@@ -1049,6 +1161,7 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(
 			snapshot.LastError = withUnlimitedPlanNote(snapshot.LastError)
 		}
 		balanceNext = balance.NextProbeAt
+		probedBalance = balance
 	} else {
 		// 余额未到期或不应跟随倍率请求：保留上一次余额，不影响倍率结果。
 		snapshot.Balance = previousBalance
@@ -1075,6 +1188,11 @@ func (s *UpstreamBillingProbeService) probeLoadedAccountWithIntervals(
 	)
 	if err := s.updateSnapshot(ctx, account, snapshot, syncRate, group); err != nil {
 		return nil, err
+	}
+	// 停调/恢复判定放在快照落库之后：只有这一轮真读到了余额才判定，而且它不参与
+	// 上面的 CAS——失败只记日志，绝不影响探测结果本身。
+	if probedBalance != nil {
+		s.applyUpstreamBalanceAutoSuspend(ctx, account.ID, probedBalance, now)
 	}
 	if syncRate != nil {
 		// 写回是后台任务的裸 SQL，不经过管理端路由，因此不会产生 audit_logs 行。
@@ -1407,9 +1525,17 @@ func decodeUpstreamBillingProbeSnapshot(extra map[string]any) *UpstreamBillingPr
 	if err := json.Unmarshal(raw, &snapshot); err != nil || snapshot.Status == "" {
 		return nil
 	}
-	if snapshot.Status != UpstreamBillingProbeStatusOK &&
-		snapshot.Status != UpstreamBillingProbeStatusUnsupported &&
-		snapshot.Status != UpstreamBillingProbeStatusFailed {
+	// 新状态（exhausted / unknown / disabled）同样放行：它们是余额段自己写下的
+	// 真实结论，若在这里被整份丢掉，调度周期会认为「从未探测过」而每轮重探，
+	// 也会让停调标记之外的一切上下文凭空消失。
+	switch snapshot.Status {
+	case UpstreamBillingProbeStatusOK,
+		UpstreamBillingProbeStatusUnsupported,
+		UpstreamBillingProbeStatusFailed,
+		UpstreamBillingProbeStatusExhausted,
+		UpstreamBillingProbeStatusUnknown,
+		UpstreamBillingProbeStatusDisabled:
+	default:
 		return nil
 	}
 	return &snapshot

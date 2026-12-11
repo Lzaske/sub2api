@@ -552,6 +552,16 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamGroupRate(
 	names := []string{}
 	groupErr := ""
 	lastStatus := 0
+	// authHint 单独攒：管理接口鉴权失败（401/403）不是「分组表里没有这个分组」，
+	// 它发生在读用户资料这一步，必须排到错误串最前面，不能被下游的
+	// group ratio unavailable 盖住。
+	authHint := ""
+	noteAuthHint := func(status int, body []byte) {
+		if authHint != "" {
+			return
+		}
+		authHint = upstreamNewAPIMgmtAuthHint(status, body)
+	}
 
 	// ① 首选：按账号自己的推理 Key 精确匹配 /api/token/ 里那条令牌，拿它自己的
 	// 分组。用户默认分组（/api/user/self）实测可能不在 groups 列表里（default），
@@ -597,8 +607,11 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamGroupRate(
 			} else if groupErr == "" {
 				groupErr = "group:" + parseErr.Error()
 			}
-		} else if groupErr == "" {
-			groupErr = "user group unavailable"
+		} else {
+			noteAuthHint(selfReply.status, selfReply.body)
+			if groupErr == "" {
+				groupErr = "user group unavailable"
+			}
 		}
 	}
 
@@ -607,6 +620,9 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamGroupRate(
 			groupErr = "group:no usable group"
 		}
 		detail := redactUpstreamSecret(strings.Join(codes, " ")+" "+groupErr, token)
+		if authHint != "" {
+			detail = redactUpstreamSecret(authHint+"; "+detail, token)
+		}
 		return nil, detail, lastStatus,
 			fmt.Errorf("new-api account group unavailable (%s)", detail)
 	}
@@ -620,7 +636,11 @@ func (s *UpstreamBillingProbeService) fetchNewAPIUpstreamGroupRate(
 	}
 	codes = append(codes, code)
 	if groupsReply.failure != "" || groupsReply.status < 200 || groupsReply.status >= 300 {
+		noteAuthHint(groupsReply.status, groupsReply.body)
 		detail := redactUpstreamSecret(strings.Join(codes, " "), token)
+		if authHint != "" {
+			detail = redactUpstreamSecret(authHint+"; "+detail, token)
+		}
 		return nil, detail, groupsReply.status,
 			fmt.Errorf("new-api group ratios unavailable (%s)", detail)
 	}

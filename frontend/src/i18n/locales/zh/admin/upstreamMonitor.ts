@@ -32,6 +32,8 @@ export default {
       failed: '读取失败',
       unsupported: '不支持',
       unknown: '未采集',
+      exhausted: '额度耗尽',
+      disabled: '未开启探测',
     },
     actions: {
       exportCsv: '导出 CSV',

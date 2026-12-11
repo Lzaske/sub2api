@@ -54,6 +54,7 @@ WITH src AS (
   SELECT a.id, a.name, COALESCE(a.notes,'') AS notes, a.platform, a.type, a.status,
          a.extra->'upstream_billing_probe' AS probe,
          a.extra->>'upstream_billing_rate_sync_enabled' AS rate_sync_text,
+         COALESCE(a.extra->>'upstream_billing_probe_enabled','') AS probe_enabled_text,
          -- site 是账号 base_url 的主机名：同一站点的多个渠道共用同一份站点余额，
          -- 显示时要合并成一行。去掉协议与路径，保留端口（不同端口的部署是不同站点）。
          COALESCE(lower(regexp_replace(regexp_replace(btrim(COALESCE(a.credentials->>'base_url','')), '^[A-Za-z][A-Za-z0-9+.-]*://', ''), '[/?#].*$', '')), '') AS site
@@ -64,7 +65,7 @@ WITH src AS (
     AND ($3 = '' OR a.status = $3)
     AND ($4 = '' OR a.name ILIKE '%' || $4 || '%' OR COALESCE(a.notes,'') ILIKE '%' || $4 || '%' OR ($6::bigint > 0 AND a.id = $6::bigint))
 ), shaped AS (
-  SELECT id, name, notes, platform, type, status, rate_sync_text, site,
+  SELECT id, name, notes, platform, type, status, rate_sync_text, site, probe_enabled_text,
     NULLIF(probe->>'upstream_kind','') AS upstream_kind,
     NULLIF(probe->'balance'->'data'->>'remaining','') AS balance_text,
     NULLIF(probe->'balance'->'data'->>'wallet_balance','') AS wallet_balance_text,
@@ -72,7 +73,11 @@ WITH src AS (
     NULLIF(probe->'balance'->'data'->>'unit_assumed','') AS unit_assumed_text,
     COALESCE(NULLIF(probe->'balance'->'data'->>'unit',''), NULLIF(probe->'balance'->'data'->>'wallet_unit','')) AS unit,
     NULLIF(probe->'balance'->'data'->>'unlimited','') AS unlimited_text,
-    NULLIF(probe->'balance'->>'status','') AS balance_status,
+    -- 自动检测关闭的账号没有「当前余额」可言：它既不是 unsupported（那会让人以为
+    -- 上游不支持探测、去查上游），也不是 failed。统一落 disabled，页面直接说
+    -- 「未启用探测」。余额数值照常带出，手动「立即读取」的结果仍能看见。
+    CASE WHEN probe_enabled_text <> 'true' THEN 'disabled'
+         ELSE NULLIF(probe->'balance'->>'status','') END AS balance_status,
     NULLIF(probe->'balance'->>'received_at','') AS balance_received_at,
     NULLIF(probe->'balance'->>'fresh_until','') AS balance_fresh_until,
     NULLIF(probe->'balance'->>'last_error','') AS balance_error,
@@ -110,7 +115,10 @@ WITH shaped AS (
     NULLIF(extra->'upstream_billing_probe'->'balance'->'data'->>'unit_assumed','') AS unit_assumed_text,
     COALESCE(NULLIF(extra->'upstream_billing_probe'->'balance'->'data'->>'unit',''), NULLIF(extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_unit','')) AS unit,
     NULLIF(extra->'upstream_billing_probe'->'balance'->'data'->>'unlimited','') AS unlimited_text,
-    NULLIF(extra->'upstream_billing_probe'->'balance'->>'status','') AS balance_status,
+    COALESCE(extra->>'upstream_billing_probe_enabled','') AS probe_enabled_text,
+    -- 与列表 CTE 完全相同的状态口径：自动检测关闭一律落 disabled。
+    CASE WHEN COALESCE(extra->>'upstream_billing_probe_enabled','') <> 'true' THEN 'disabled'
+         ELSE NULLIF(extra->'upstream_billing_probe'->'balance'->>'status','') END AS balance_status,
     NULLIF(extra->'upstream_billing_probe'->'balance'->>'received_at','') AS balance_received_at,
     NULLIF(extra->'upstream_billing_probe'->'balance'->>'fresh_until','') AS balance_fresh_until,
     NULLIF(extra->'upstream_billing_probe'->'balance'->>'last_error','') AS balance_error,
@@ -149,7 +157,7 @@ const upstreamMonitorSelectColumns = `
 const upstreamMonitorStatusFilter = ` AND (
   $5 = '' OR $5 = 'all'
   OR ($5 = 'stale' AND COALESCE(v.balance_status,'unknown') = 'stale')
-  OR ($5 = 'stale' AND v.balance_status IN ('ok','unlimited') AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW())
+  OR ($5 = 'stale' AND v.balance_status IN ('ok','unlimited','exhausted') AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW())
   OR ($5 NOT IN ('','all','stale') AND COALESCE(v.balance_status,'unknown') = $5)
 )`
 
@@ -165,13 +173,15 @@ func upstreamMonitorOrder(sort string) string {
 }
 
 // upstreamMonitorGroupPickOrder 决定同一站点有多个渠道时用哪一行代表该站点：
-// 先按余额状态健康度（ok > unlimited > pending > stale > unsupported > failed，
-// 无限额度套餐不是坏状态）；健康度相同则「新鲜窗口未过期」的优先，再按采样
-// 时间新的优先；最后按账号 id 稳定排序。列表与币种合计共用这一份排序，两次
-// 查询因此一定选中同一行。
+// 先按余额状态健康度（exhausted > ok > unlimited > pending > stale > unknown >
+// disabled > unsupported > failed；无限额度套餐不是坏状态，exhausted 是「确认
+// 没钱了」这一最重要的事实，必须排在最前面）；健康度相同则「新鲜窗口未过期」的
+// 优先，再按采样时间新的优先；最后按账号 id 稳定排序。列表与币种合计共用这一份
+// 排序，两次查询因此一定选中同一行。
 const upstreamMonitorGroupPickOrder = `CASE COALESCE(v.balance_status,'unknown')
-      WHEN 'ok' THEN 0 WHEN 'unlimited' THEN 1 WHEN 'pending' THEN 2
-      WHEN 'stale' THEN 3 WHEN 'unsupported' THEN 4 WHEN 'failed' THEN 5 ELSE 6 END,
+      WHEN 'exhausted' THEN 0 WHEN 'ok' THEN 1 WHEN 'unlimited' THEN 2 WHEN 'pending' THEN 3
+      WHEN 'stale' THEN 4 WHEN 'unknown' THEN 5 WHEN 'disabled' THEN 6
+      WHEN 'unsupported' THEN 7 WHEN 'failed' THEN 8 ELSE 9 END,
       CASE WHEN v.balance_fresh_until ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T'
              AND v.balance_fresh_until::timestamptz >= NOW() THEN 0 ELSE 1 END,
       v.balance_received_at DESC NULLS LAST, v.id ASC`
@@ -253,7 +263,10 @@ FROM (
     v.effective_balance_num AS balance
   FROM valued v
   WHERE v.effective_balance_num IS NOT NULL
-    AND COALESCE(v.balance_status, '') NOT IN ('', 'failed', 'unsupported', 'pending', 'unlimited')
+    -- exhausted 必须参与合计：0 与负数是真实读到的余额，把它排除掉会让顶部
+    -- 合计在一个欠费站点上继续显示「还有钱」。unknown / disabled 没有可信数字，
+    -- 它们本来就没有 effective_balance_num，但仍然显式列出以免以后放宽门槛。
+    AND COALESCE(v.balance_status, '') NOT IN ('', 'failed', 'unsupported', 'pending', 'unlimited', 'unknown', 'disabled')
   ORDER BY v.group_key, ` + upstreamMonitorGroupPickOrder + `
 ) per_group
 GROUP BY COALESCE(per_group.unit,'')
@@ -464,12 +477,15 @@ func (r *upstreamMonitorRepository) Overview(ctx context.Context, now time.Time)
 	err := r.db.QueryRowContext(ctx, upstreamMonitorOverviewCTE+`
 SELECT
   COUNT(*),
-  COUNT(*) FILTER (WHERE v.effective_balance_num IS NOT NULL AND COALESCE(v.balance_status, '') NOT IN ('', 'failed', 'unsupported', 'pending')),
+  COUNT(*) FILTER (WHERE v.effective_balance_num IS NOT NULL AND COALESCE(v.balance_status, '') NOT IN ('', 'failed', 'unsupported', 'pending', 'unknown', 'disabled')),
   COUNT(*) FILTER (WHERE COALESCE(v.balance_status,'') IN ('ok','unlimited') AND (v.balance_fresh_until IS NULL OR v.balance_fresh_until::timestamptz >= NOW())),
   COUNT(*) FILTER (WHERE v.balance_status = 'pending'),
   COUNT(*) FILTER (WHERE v.balance_status = 'failed'),
   COUNT(*) FILTER (WHERE v.balance_status = 'unsupported'),
-  COUNT(*) FILTER (WHERE COALESCE(v.balance_status,'unknown') = 'stale' OR (v.balance_status IN ('ok','unlimited') AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW())),
+  COUNT(*) FILTER (WHERE COALESCE(v.balance_status,'unknown') = 'stale' OR (v.balance_status IN ('ok','unlimited','exhausted') AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW())),
+  -- 余额为 0 / 为负是独立的一档：它不是 failed（探测成功了），也不是 healthy。
+  -- 单独计数，页面才能一眼看出有几个账号已经没钱、并且可能已被自动停调。
+  COUNT(*) FILTER (WHERE v.balance_status = 'exhausted' AND (v.balance_fresh_until IS NULL OR v.balance_fresh_until::timestamptz >= NOW())),
   COUNT(*) FILTER (WHERE v.rate_text IS NOT NULL)
 FROM valued v`).Scan(
 		&overview.TotalAccounts,
@@ -479,6 +495,7 @@ FROM valued v`).Scan(
 		&overview.Failed,
 		&overview.Unsupported,
 		&overview.Stale,
+		&overview.Exhausted,
 		&overview.RateKnown,
 	)
 	if err != nil {
@@ -509,15 +526,17 @@ FROM valued v
 LEFT JOIN upstream_monitor_state st ON st.account_id = v.id
 LEFT JOIN upstream_monitor_alert_rules ar ON ar.account_id = v.id
 WHERE v.balance_status IS NOT NULL AND (
-    COALESCE(v.balance_status,'unknown') NOT IN ('pending','ok','unlimited')
-    OR (v.balance_status IN ('ok','unlimited') AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW())
+    COALESCE(v.balance_status,'unknown') NOT IN ('pending','ok','unlimited','disabled')
+    OR (v.balance_status IN ('ok','unlimited','exhausted') AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW())
   )
 ORDER BY CASE
-    WHEN COALESCE(v.balance_status,'unknown') = 'failed' THEN 0
-    WHEN COALESCE(v.balance_status,'unknown') = 'unsupported' THEN 1
-    WHEN COALESCE(v.balance_status,'unknown') = 'stale' THEN 2
-    WHEN v.balance_status IN ('ok','unlimited') AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW() THEN 3
-    ELSE 4 END,
+    WHEN COALESCE(v.balance_status,'unknown') = 'exhausted' THEN 0
+    WHEN COALESCE(v.balance_status,'unknown') = 'failed' THEN 1
+    WHEN COALESCE(v.balance_status,'unknown') = 'unsupported' THEN 2
+    WHEN COALESCE(v.balance_status,'unknown') = 'unknown' THEN 3
+    WHEN COALESCE(v.balance_status,'unknown') = 'stale' THEN 4
+    WHEN v.balance_status IN ('ok','unlimited','exhausted') AND v.balance_fresh_until IS NOT NULL AND v.balance_fresh_until::timestamptz < NOW() THEN 5
+    ELSE 6 END,
   v.name ASC, v.id ASC
 LIMIT 5`)
 	if err != nil {
@@ -612,30 +631,48 @@ LIMIT $4 OFFSET $5`,
 	return items, total, rows.Err()
 }
 
-func (r *upstreamMonitorRepository) ListProbeSnapshots(ctx context.Context) ([]service.UpstreamProbeSnapshot, error) {
-	rows, err := r.db.QueryContext(ctx, `
-SELECT a.id,
-  COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->>'status',''),''),
-  CASE WHEN COALESCE(a.extra->'upstream_billing_probe'->'balance'->>'status','') NOT IN ('', 'failed', 'unsupported', 'pending')
-    THEN COALESCE(
-      NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'remaining',''),
-      NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_balance',''),
-      ''
-    )
+// upstreamMonitorProbeSnapshotsQuery 抽成常量，让口径可以被单测守住（见
+// TestUpstreamMonitorProbeDisabledStatus），而不是内联在方法里改不动也测不到。
+const upstreamMonitorProbeSnapshotsQuery = `
+WITH src AS (
+  SELECT a.id,
+    CASE WHEN COALESCE(a.extra->>'upstream_billing_probe_enabled','') <> 'true' THEN 'disabled'
+         ELSE COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->>'status',''),'')
+    END AS balance_status,
+    NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'remaining','') AS remaining_text,
+    NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_balance','') AS wallet_balance_text,
+    COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'unit',''), NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_unit',''), '') AS unit,
+    COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'data'->>'effective_rate_multiplier',''),'') AS rate_text,
+    COALESCE((a.extra->'upstream_billing_probe'->'balance')::text,'') AS balance_json,
+    COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'unlimited','') = 'true', false) AS unlimited
+  FROM accounts a
+  WHERE a.deleted_at IS NULL AND a.extra ? 'upstream_billing_probe'
+)
+SELECT s.id,
+  s.balance_status,
+  CASE WHEN s.balance_status NOT IN ('', 'failed', 'unsupported', 'pending', 'unknown', 'disabled')
+    THEN COALESCE(s.remaining_text, s.wallet_balance_text, '')
     ELSE ''
   END,
-  CASE WHEN COALESCE(a.extra->'upstream_billing_probe'->'balance'->>'status','') NOT IN ('', 'failed', 'unsupported', 'pending')
-    AND NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'remaining','') IS NULL
-    AND NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_balance','') IS NOT NULL
+  CASE WHEN s.balance_status NOT IN ('', 'failed', 'unsupported', 'pending', 'unknown', 'disabled')
+    AND s.remaining_text IS NULL
+    AND s.wallet_balance_text IS NOT NULL
     THEN 'wallet'
     ELSE ''
   END,
-  COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'unit',''), NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'wallet_unit',''), ''),
-  COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'data'->>'effective_rate_multiplier',''),''),
-  COALESCE((a.extra->'upstream_billing_probe'->'balance')::text,''),
-  COALESCE(NULLIF(a.extra->'upstream_billing_probe'->'balance'->'data'->>'unlimited','') = 'true', false)
-FROM accounts a
-WHERE a.deleted_at IS NULL AND a.extra ? 'upstream_billing_probe'`)
+  s.unit,
+  s.rate_text,
+  s.balance_json,
+  s.unlimited
+FROM src s`
+
+func (r *upstreamMonitorRepository) ListProbeSnapshots(ctx context.Context) ([]service.UpstreamProbeSnapshot, error) {
+	// 状态口径与列表/合计完全一致：自动检测关闭一律落 disabled。它不是 failed，
+	// 也没有「当前余额」可采，采样器据此跳过整行。
+	//
+	// 查询在 src 里把状态算一次，后面的金额 / 作用域门槛都引用同一个
+	// s.balance_status，避免同一段 CASE 抄三遍后改漏一处。
+	rows, err := r.db.QueryContext(ctx, upstreamMonitorProbeSnapshotsQuery)
 	if err != nil {
 		return nil, err
 	}

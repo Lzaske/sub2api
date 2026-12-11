@@ -32,6 +32,8 @@ export default {
       failed: 'Failed',
       unsupported: 'Unsupported',
       unknown: 'Not sampled',
+      exhausted: 'Exhausted',
+      disabled: 'Probe disabled',
     },
     actions: {
       exportCsv: 'Export CSV',

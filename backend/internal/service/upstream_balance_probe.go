@@ -115,7 +115,15 @@ type upstreamBalanceReply struct {
 	retryAfter time.Duration
 	kind       string
 	data       map[string]any
+	// note 是一句可执行的排障提示（典型是管理接口鉴权失败：缺哪个 scope、该去哪里
+	// 勾）。它只进余额快照的 last_error，绝不进日志或接口返回值。
+	note string
 }
+
+// upstreamBalanceUnknownReason 表示「上游认得、但一个可信余额都没读到」。它与
+// unsupported（上游压根没有这个端点）和 failed（请求失败）都不同：账号可能只是
+// 管理令牌缺权限，主人补上 scope 就能读到真实余额。
+const upstreamBalanceUnknownReason = "unknown"
 
 // upstreamBalanceProbeFollowRate 报告倍率请求之后是否还应该请求余额：
 // 传输失败会重复，401/403/429 表示上游拒绝 Key 或要求退避，再打一次只会
@@ -294,14 +302,28 @@ func upstreamBalanceSnapshotFromResult(
 		}
 	}
 	status := UpstreamBillingProbeStatusFailed
-	if reason == "unsupported" {
+	switch reason {
+	case "unsupported":
 		status = UpstreamBillingProbeStatusUnsupported
+	case upstreamBalanceUnknownReason:
+		// 上游认得、但一个可信余额都没读到（典型是管理令牌缺 scope）。它既不是
+		// unsupported（上游有这个端点），也不是 failed（请求本身没坏）：账号可能
+		// 只是缺权限，主人补上 scope 就能读到真实余额。绝不停调。
+		status = UpstreamBillingProbeStatusUnknown
 	}
 	snapshot := &UpstreamBalanceSnapshot{
 		Status:        status,
 		LastAttemptAt: now,
 		HTTPStatus:    result.status,
 		LastError:     reason,
+	}
+	if result.note != "" {
+		// 可执行提示排在稳定原因之后：先说「是什么状态」，再说「怎么修」。
+		if snapshot.LastError == "" {
+			snapshot.LastError = result.note
+		} else {
+			snapshot.LastError = snapshot.LastError + "; " + result.note
+		}
 	}
 	if previous != nil {
 		snapshot.Data = previous.Data
@@ -313,26 +335,86 @@ func upstreamBalanceSnapshotFromResult(
 
 // upstreamBalanceDataStatus 决定一次解析成功的余额快照对外显示什么状态。
 //
-// 读到有限金额（Key 剩余额度或账户钱包余额）时是 ok。只有「不限额」标记、却
-// 没有任何可以显示的金额时才是 unlimited：new-api 的无限额度套餐就是这种
-// 形态——dashboard 账单给的是 1e8 哨兵（不是余额），但 /api/usage/token/ 能
-// 报出已用金额。把它判成 unsupported 会让页面以为探测坏了，实际它只是没有
-// 有限余额可显示。
+// 读到有限金额（Key 剩余额度或账户钱包余额）时：金额 > 0 是 ok，金额 <= 0 是
+// exhausted——上游好好地回答了「你还剩多少钱」，只是答案是「没了」或「负数」，
+// 这既不是 ok 也不是 unsupported。
+//
+// 注意状态只描述「读到了什么」，不描述「要不要停调」：即使数据带显式 unlimited
+// 标记，金额 <= 0 仍然落 exhausted，页面才能如实显示「钱包是负的」。要不要因此
+// 停调由 upstreamBalanceAutoSuspendDecide 判定，那里对 unlimited 一律不停。
+//
+// 只有「不限额」标记、却没有任何可以显示的金额时才是 unlimited：new-api 的
+// 无限额度套餐就是这种形态——/api/usage/token/ 明确回 unlimited_quota=true
+// （显式信号），dashboard 账单给的是 1e8 哨兵（不是余额），但能报出已用金额。
+//
+// suspected_sentinel 表示只读到 1e8 哨兵、其它信号一个都读不到。它落 unknown：
+// 哨兵不是余额，猜错就会把还有钱的账号停掉，所以绝不能凭它判 unlimited。
 func upstreamBalanceDataStatus(data map[string]any) string {
 	if data == nil {
 		return UpstreamBillingProbeStatusOK
 	}
+	if remaining, hasRemaining := data["remaining"].(float64); hasRemaining {
+		if remaining <= 0 {
+			return UpstreamBillingProbeStatusExhausted
+		}
+		return UpstreamBillingProbeStatusOK
+	}
+	if wallet, hasWallet := data["wallet_balance"].(float64); hasWallet {
+		if wallet <= 0 {
+			return UpstreamBillingProbeStatusExhausted
+		}
+		return UpstreamBillingProbeStatusOK
+	}
+	if suspected, _ := data["suspected_sentinel"].(bool); suspected {
+		return UpstreamBillingProbeStatusUnknown
+	}
+	if upstreamBalanceDataIsUnlimited(data) {
+		return UpstreamBillingProbeStatusUnlimited
+	}
+	return UpstreamBillingProbeStatusOK
+}
+
+// upstreamBalanceWalletStatusFor 给读到的账户钱包余额定 wallet_status：<= 0 不是
+// 「可用」。写成 available 会让页面在欠费时照旧显示绿色钱包，与「已因余额停调」
+// 自相矛盾。
+func upstreamBalanceWalletStatusFor(balance float64) string {
+	if balance <= 0 {
+		return "exhausted"
+	}
+	return "available"
+}
+
+// upstreamBalanceDataIsUnlimited 报告这份数据是否带显式的「不限额」信号。
+// 只有显式信号才算：1e8 哨兵这类占位数字永远不算余额，也永远不算不限额。
+func upstreamBalanceDataIsUnlimited(data map[string]any) bool {
+	if data == nil {
+		return false
+	}
 	unlimited, _ := data["unlimited"].(bool)
-	if !unlimited {
-		return UpstreamBillingProbeStatusOK
+	return unlimited
+}
+
+// upstreamBalanceExplicitRemaining 取出这份余额数据里「可以拿来判停调」的明确
+// 剩余金额。口径按优先级：
+//  1. remaining（Key 剩余额度 / 账户余额，取决于来源）；
+//  2. wallet_balance（账户钱包余额）。
+//
+// 返回 false 表示一个可信的金额都没有（典型是只读到哨兵或只有已用金额），
+// 调用方必须因此不做任何停调或恢复动作：读不到就不动，fail-safe 是不停调。
+//
+// 绝对值达到 1e11 的值已经被 applyUpstreamBalanceNumericGuards 降级成文本，
+// 不会以 float64 出现在这里，因此不会被当成余额。
+func upstreamBalanceExplicitRemaining(data map[string]any) (float64, bool) {
+	if data == nil {
+		return 0, false
 	}
-	if _, hasRemaining := data["remaining"].(float64); hasRemaining {
-		return UpstreamBillingProbeStatusOK
+	if value, ok := data["remaining"].(float64); ok && !math.IsNaN(value) && !math.IsInf(value, 0) {
+		return value, true
 	}
-	if _, hasWallet := data["wallet_balance"].(float64); hasWallet {
-		return UpstreamBillingProbeStatusOK
+	if value, ok := data["wallet_balance"].(float64); ok && !math.IsNaN(value) && !math.IsInf(value, 0) {
+		return value, true
 	}
-	return UpstreamBillingProbeStatusUnlimited
+	return 0, false
 }
 
 // upstreamBalanceDataHasFiniteMoney 报告解析结果里有没有可显示、可累加的有限
@@ -496,6 +578,9 @@ func parseUpstreamBalanceResponse(body []byte) (map[string]any, error) {
 //   - 绝对值达到 1e11 的余额只保留文本，页面汇总与样本写入都不会溢出；
 //   - 不限额的 Key 若用负值占位「无配额」，remaining 不落数值（-1 会被采样
 //     与汇总读成负余额）；钱包余额是真实金额，照常保留。
+//
+// 非 unlimited 的负余额是真实透支（欠费），必须原样保留：它正是停调判定要用的
+// 那个数，clamp 到 0 会把「欠了 $3.20」显示成「剩 $0」，把停调理由抹掉。
 func applyUpstreamBalanceNumericGuards(data map[string]any) {
 	for _, key := range []string{"remaining", "wallet_balance"} {
 		value, ok := data[key].(float64)

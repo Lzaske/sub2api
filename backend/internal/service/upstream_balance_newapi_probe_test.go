@@ -233,6 +233,29 @@ func TestParseUpstreamNewAPIMgmtUserBalanceAssumedRatio(t *testing.T) {
 	require.NotContains(t, data, "mgmt_uid", "an empty uid must not be written")
 }
 
+// quota=0 是合法答复：余额正好用尽。原样换算成 0，绝不夹到负数、也绝不当成
+// 解析失败（旧实现 `remaining < 0` 会把这类答复整份丢掉）。
+func TestParseUpstreamNewAPIMgmtUserBalanceZeroQuota(t *testing.T) {
+	body := []byte(`{"success":true,"data":{"id":12345,"quota":0,"used_quota":1000000}}`)
+	data, err := parseUpstreamNewAPIMgmtUserBalance(body, 500000, "12345")
+	require.NoError(t, err)
+	require.InDelta(t, 0, data["remaining"], 1e-9)
+	require.Equal(t, "exhausted", data["wallet_status"], "a zero balance is not an available wallet")
+	require.InDelta(t, 2, data["used"], 1e-6)
+	require.Equal(t, UpstreamBillingProbeStatusExhausted, upstreamBalanceDataStatus(data))
+}
+
+// quota 为负（欠费透支）同样是合法答复：原样换算成负美元，不能夹到 0——
+// 夹掉之后就分不出「正好用尽」和「已经透支」，主人要看的正是这个区别。
+func TestParseUpstreamNewAPIMgmtUserBalanceNegativeQuota(t *testing.T) {
+	body := []byte(`{"success":true,"data":{"id":12345,"quota":-1600000,"used_quota":1000000}}`)
+	data, err := parseUpstreamNewAPIMgmtUserBalance(body, 500000, "12345")
+	require.NoError(t, err)
+	require.InDelta(t, -3.2, data["remaining"], 1e-6)
+	require.Equal(t, "exhausted", data["wallet_status"])
+	require.Equal(t, UpstreamBillingProbeStatusExhausted, upstreamBalanceDataStatus(data))
+}
+
 // 哨兵/无余额且有 mgmt 字段时走管理接口：拿到真实余额，不再显示「无限额度」。
 func TestFetchBalanceMgmtFallbackForUnlimitedSentinel(t *testing.T) {
 	svc, recorder := upstreamNewAPIProbeTestService(
@@ -293,7 +316,9 @@ func TestRedactUpstreamSecret(t *testing.T) {
 	require.Equal(t, "", redactUpstreamSecret("", "secret"))
 }
 
-// 哨兵 + unlimited + 无余额：记 unlimited 而不是 unsupported，且带已用金额。
+// 哨兵 + 无余额：只读到 1e8 哨兵、其它信号一个都读不到，必须落 unknown 并提示
+// 需要人工确认——哨兵是占位数字，不是余额，更不能凭它判「不限额」（否则会把
+// 欠费账号显示成无限额度）。
 func TestUpstreamBalanceDataStatusUnlimited(t *testing.T) {
 	require.Equal(t, UpstreamBillingProbeStatusUnlimited, upstreamBalanceDataStatus(map[string]any{
 		"unlimited": true, "used": 2, "unit": "USD",
@@ -305,11 +330,26 @@ func TestUpstreamBalanceDataStatusUnlimited(t *testing.T) {
 		"remaining": 12.5, "unit": "USD", "wallet_status": "available",
 	}))
 	require.Equal(t, UpstreamBillingProbeStatusOK, upstreamBalanceDataStatus(nil))
+	// 只有哨兵：unknown，且绝不停调。
+	require.Equal(t, UpstreamBillingProbeStatusUnknown, upstreamBalanceDataStatus(map[string]any{
+		"suspected_sentinel": true, "used": 100, "unit": "USD",
+	}))
+	// 余额读到 0 / 负数：exhausted，即使同时带 unlimited 标记（状态只描述读到了
+	// 什么，要不要停调另算）。
+	require.Equal(t, UpstreamBillingProbeStatusExhausted, upstreamBalanceDataStatus(map[string]any{
+		"remaining": 0.0, "unit": "USD",
+	}))
+	require.Equal(t, UpstreamBillingProbeStatusExhausted, upstreamBalanceDataStatus(map[string]any{
+		"remaining": -3.2, "unit": "USD",
+	}))
+	require.Equal(t, UpstreamBillingProbeStatusExhausted, upstreamBalanceDataStatus(map[string]any{
+		"unlimited": true, "wallet_balance": -3.2, "unit": "USD",
+	}))
 }
 
-// token_usage 与 status 都不可用、legacy 账单是 1e8 哨兵：仍识别为 new-api 的
-// 无限额度套餐，并用 legacy usage 报出已用金额。
-func TestFetchBalanceLegacySentinelBecomesUnlimited(t *testing.T) {
+// token_usage 与 status 都不可用、legacy 账单是 1e8 哨兵：只认得这是 new-api，
+// 余额读不到 → unknown + 「需人工确认」，绝不能变成 unlimited。
+func TestFetchBalanceLegacySentinelBecomesUnknown(t *testing.T) {
 	svc, recorder := upstreamNewAPIProbeTestService(
 		upstreamNewAPIProbeTestResponse(http.StatusNotFound, `{"error":"not found"}`),
 		upstreamNewAPIProbeTestResponse(http.StatusNotFound, `{"error":"not found"}`),
@@ -321,13 +361,80 @@ func TestFetchBalanceLegacySentinelBecomesUnlimited(t *testing.T) {
 	reply, err := svc.fetchBalance(context.Background(), account, time.Now())
 	require.NoError(t, err)
 	require.Equal(t, upstreamKindNewAPI, reply.kind)
-	require.Equal(t, true, reply.data["unlimited"])
+	require.Equal(t, true, reply.data["suspected_sentinel"])
+	require.NotContains(t, reply.data, "unlimited", "a lone sentinel must never become an unlimited plan")
 	require.NotContains(t, reply.data, "remaining", "the sentinel must not become a balance")
 	require.NotContains(t, reply.data, "wallet_balance")
 	require.InDelta(t, 100, reply.data["used"], 1e-6)
 	require.Equal(t, 5, len(recorder.requests))
 
 	snapshot := upstreamBalanceSnapshotFromResult(reply, nil, 5, time.Now())
-	require.Equal(t, UpstreamBillingProbeStatusUnlimited, snapshot.Status)
+	require.Equal(t, UpstreamBillingProbeStatusUnknown, snapshot.Status)
+	// 留痕文本由探测主流程写（见 probeLoadedAccountWithIntervals），这里只锁状态。
 	require.Equal(t, "", snapshot.LastError)
+}
+
+// 推理端点 403 但管理接口读到负数：两把钥匙一把被拒、一把好使，余额照样探得到。
+// 状态落 exhausted，停调判定吃的就是这个负数。
+func TestFetchBalanceUsageRejectedButMgmtReadsNegativeBalance(t *testing.T) {
+	svc, recorder := upstreamNewAPIProbeTestService(
+		upstreamNewAPIProbeTestResponse(http.StatusNotFound, `{"error":"not found"}`),
+		upstreamNewAPIProbeTestResponse(http.StatusOK, upstreamNewAPIStatusTestBody),
+		upstreamNewAPIProbeTestResponse(http.StatusForbidden, `{"success":false,"message":"no permission"}`),
+		upstreamNewAPIProbeTestResponse(http.StatusOK, `{"success":true,"data":{"id":12345,"username":"test-user","quota":-1600000,"used_quota":1000000}}`),
+	)
+	account := upstreamNewAPIProbeMgmtTestAccount()
+	reply, err := svc.fetchBalance(context.Background(), account, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, upstreamKindNewAPI, reply.kind)
+	require.InDelta(t, -3.2, reply.data["remaining"], 1e-6)
+	require.Equal(t, "exhausted", reply.data["wallet_status"])
+	require.Equal(t, 4, len(recorder.requests))
+	require.Equal(t, "https://relay.example.com/api/user/self", recorder.requests[3].URL.String())
+
+	snapshot := upstreamBalanceSnapshotFromResult(reply, nil, 5, time.Now())
+	require.Equal(t, UpstreamBillingProbeStatusExhausted, snapshot.Status)
+
+	// 负数余额必须停调：欠费透支和正好用尽是同一档。
+	decision, remaining := upstreamBalanceAutoSuspendDecide(
+		upstreamBalanceAutoSuspendSettings(true, nil),
+		snapshot,
+		upstreamBalanceAutoSuspendTestAccount(true),
+		"",
+	)
+	require.Equal(t, upstreamBalanceAutoSuspendStop, decision)
+	require.InDelta(t, -3.2, remaining, 1e-6)
+}
+
+// 两把钥匙都没读出余额（推理端点 403 + 管理接口缺 scope）：站点认得、数字读不到，
+// 落 unknown 并带出可执行提示，绝不停调。
+func TestFetchBalanceBothKeysFailBecomesUnknown(t *testing.T) {
+	scopeDenied := `{"success":false,"code":"ACCESS_TOKEN_SCOPE_DENIED","message":"scope denied","message_params":{"scope":"profile:read"}}`
+	svc, recorder := upstreamNewAPIProbeTestService(
+		upstreamNewAPIProbeTestResponse(http.StatusNotFound, `{"error":"not found"}`),
+		upstreamNewAPIProbeTestResponse(http.StatusOK, upstreamNewAPIStatusTestBody),
+		upstreamNewAPIProbeTestResponse(http.StatusForbidden, `{"success":false,"message":"no permission"}`),
+		upstreamNewAPIProbeTestResponse(http.StatusForbidden, scopeDenied),
+		upstreamNewAPIProbeTestResponse(http.StatusForbidden, scopeDenied),
+	)
+	account := upstreamNewAPIProbeMgmtTestAccount()
+	reply, err := svc.fetchBalance(context.Background(), account, time.Now())
+	require.NoError(t, err)
+	require.Equal(t, upstreamKindNewAPI, reply.kind)
+	require.Equal(t, upstreamBalanceUnknownReason, reply.failure)
+	require.Equal(t, 5, len(recorder.requests))
+
+	snapshot := upstreamBalanceSnapshotFromResult(reply, nil, 5, time.Now())
+	require.Equal(t, UpstreamBillingProbeStatusUnknown, snapshot.Status)
+	require.Contains(t, snapshot.LastError, upstreamNewAPIMgmtScopeDeniedCode)
+	require.Contains(t, snapshot.LastError, "profile:read")
+
+	// 读不到余额绝不停调：不确定时不动是硬性口径。
+	decision, _ := upstreamBalanceAutoSuspendDecide(
+		upstreamBalanceAutoSuspendSettings(true, nil),
+		snapshot,
+		upstreamBalanceAutoSuspendTestAccount(true),
+		"",
+	)
+	require.Equal(t, upstreamBalanceAutoSuspendNoop, decision)
 }

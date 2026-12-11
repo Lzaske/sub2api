@@ -1456,8 +1456,57 @@ describe("admin SettingsView payment visible method controls", () => {
     expect(updateUpstreamBillingProbeSettings).toHaveBeenCalledWith({
       enabled: true,
       interval_minutes: 60,
+      // 老库没有这两个键时前端回落成默认值（开 + 0 美元），
+      // 保存时也必须把回落后的值一起写回去，不能丢字段。
+      stop_on_zero_balance: true,
+      stop_below_usd: 0,
     });
     expect(showSuccess).toHaveBeenCalledWith("上游倍率自动探测设置已保存");
+  });
+
+  it("saves the zero-balance auto stop switch and threshold", async () => {
+    getUpstreamBillingProbeSettings.mockResolvedValueOnce({
+      enabled: true,
+      interval_minutes: 30,
+      stop_on_zero_balance: true,
+      stop_below_usd: 0,
+    });
+
+    const wrapper = mountView();
+
+    await flushPromises();
+    await openGatewayTab(wrapper);
+
+    const card = wrapper.get('[data-testid="upstream-billing-probe-settings"]');
+    expect(card.find('[data-testid="upstream-billing-probe-stop-on-zero-balance"]').exists()).toBe(true);
+    // 开关打开时阈值输入框可见。
+    expect(card.find('[data-testid="upstream-billing-probe-stop-below-usd"]').exists()).toBe(true);
+
+    await card.get('[data-testid="upstream-billing-probe-stop-below-usd"]').setValue(1.5);
+    await card.get('[data-testid="upstream-billing-probe-save"]').trigger("click");
+    await flushPromises();
+
+    expect(updateUpstreamBillingProbeSettings).toHaveBeenCalledWith({
+      enabled: true,
+      interval_minutes: 30,
+      stop_on_zero_balance: true,
+      stop_below_usd: 1.5,
+    });
+
+    // 关掉开关后阈值输入框隐藏，但阈值本身仍要保留在保存值里。
+    await card.get('[data-testid="upstream-billing-probe-stop-on-zero-balance"]').setValue(false);
+    await flushPromises();
+    expect(card.find('[data-testid="upstream-billing-probe-stop-below-usd"]').exists()).toBe(false);
+
+    await card.get('[data-testid="upstream-billing-probe-save"]').trigger("click");
+    await flushPromises();
+
+    expect(updateUpstreamBillingProbeSettings).toHaveBeenLastCalledWith({
+      enabled: true,
+      interval_minutes: 30,
+      stop_on_zero_balance: false,
+      stop_below_usd: 1.5,
+    });
   });
 
   it("loads and saves configurable Grok cross-client model mapping", async () => {

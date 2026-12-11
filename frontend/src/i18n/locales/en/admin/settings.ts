@@ -501,6 +501,12 @@ export default {
         enabledHint: 'When enabled, scheduled detection runs only for accounts that also enable automatic detection. Disabling stops all scheduled detection; manual detection remains available.',
         intervalMinutes: 'Detection interval (minutes)',
         intervalHint: 'Range: 5–1440 minutes. A successful result remains valid for two detection intervals.',
+        stopOnZeroBalance: 'Stop scheduling when balance runs out',
+        stopOnZeroBalanceHint:
+          'When enabled, an account is marked unschedulable once detection reports an explicit remaining credit at or below the threshold (an overdrawn negative balance counts too). Only fires on a successful detection that read a real amount; failed detections, unlimited plans and unreadable balances never stop scheduling.',
+        stopBelowUsd: 'Stop threshold (USD)',
+        stopBelowUsdHint:
+          'Stop scheduling once the remaining credit is at or below this value; 0 means only zero or negative balances. A negative value allows a small overdraft before stopping (e.g. -1 also stops at $0.50 left).',
         saved: 'Upstream rate auto detection settings saved',
         saveFailed: 'Failed to save upstream rate auto detection settings'
       },

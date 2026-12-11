@@ -1110,7 +1110,7 @@ export interface UpstreamBillingData {
   observed_at: string
 }
 
-export type UpstreamBillingProbeStatus = 'ok' | 'unsupported' | 'failed'
+export type UpstreamBillingProbeStatus = 'ok' | 'unsupported' | 'failed' | 'unlimited' | 'exhausted' | 'unknown' | 'disabled'
 
 export interface UpstreamBillingProbeSnapshot {
   status: UpstreamBillingProbeStatus
@@ -1130,6 +1130,12 @@ export interface UpstreamBillingProbeSnapshot {
 export interface UpstreamBillingProbeSettings {
   enabled: boolean
   interval_minutes: number
+  balance_interval_minutes?: number
+  // stop_on_zero_balance：余额探到 <= stop_below_usd 就自动停调该账号。
+  // 两个字段都是可选的：老库里没有这些键，缺省时后端回落成 true / 0，
+  // 前端因此不能用 `!== undefined` 之外的判断。
+  stop_on_zero_balance?: boolean
+  stop_below_usd?: number
 }
 
 export interface UpstreamBillingProbeResult {

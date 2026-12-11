@@ -6,7 +6,11 @@
 
 import { apiClient } from '../client'
 
-export type UpstreamBalanceStatus = 'ok' | 'unlimited' | 'pending' | 'stale' | 'failed' | 'unsupported' | 'unknown'
+// UpstreamBalanceStatus 是上游监控页显示的余额状态。
+// exhausted = 探测成功且读到了明确的剩余金额，但金额 <= 0（用尽或欠费透支）；
+// disabled = 该账号没有开启自动探测，压根没有余额可读（与 unknown「开了但没读到」
+// 必须能分开：前者不需要排障，后者需要）。
+export type UpstreamBalanceStatus = 'ok' | 'unlimited' | 'pending' | 'stale' | 'failed' | 'unsupported' | 'unknown' | 'exhausted' | 'disabled'
 
 export type UpstreamSiteKind = 'sub2api' | 'newapi' | 'openai_compatible' | 'official' | 'custom'
 
@@ -121,6 +125,8 @@ export interface UpstreamMonitorOverview {
   stale: number
   failed: number
   unsupported: number
+  /** exhausted = 探测成功且读到明确的剩余金额，但金额 <= 0（用尽或欠费透支）。 */
+  exhausted?: number
   rate_known: number
   rate_changes_24h: number
   currencies: UpstreamCurrencyTotal[]

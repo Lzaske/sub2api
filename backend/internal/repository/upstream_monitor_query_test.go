@@ -195,11 +195,13 @@ func TestUpstreamMonitorListQuerySearchPriority(t *testing.T) {
 // TestUpstreamMonitorUnlimitedHealthRanking 守住「无限额度」的排位与合计口径：
 // 无限额度套餐不是坏状态，健康度排在 ok 之后、pending 之前；它没有有限余额，
 // 币种合计必须跳过它，免得把已用金额当成余额累加。
+// exhausted（余额读到 <= 0）排在最前：它是「确认没钱了」这一最重要的事实。
 func TestUpstreamMonitorUnlimitedHealthRanking(t *testing.T) {
 	order := upstreamMonitorGroupPickOrder
 	for _, want := range []string{
-		"WHEN 'ok' THEN 0 WHEN 'unlimited' THEN 1 WHEN 'pending' THEN 2",
-		"WHEN 'stale' THEN 3 WHEN 'unsupported' THEN 4 WHEN 'failed' THEN 5",
+		"WHEN 'exhausted' THEN 0 WHEN 'ok' THEN 1 WHEN 'unlimited' THEN 2 WHEN 'pending' THEN 3",
+		"WHEN 'stale' THEN 4 WHEN 'unknown' THEN 5 WHEN 'disabled' THEN 6",
+		"WHEN 'unsupported' THEN 7 WHEN 'failed' THEN 8",
 	} {
 		if !strings.Contains(order, want) {
 			t.Fatalf("group pick order missing %q", want)
@@ -211,5 +213,51 @@ func TestUpstreamMonitorUnlimitedHealthRanking(t *testing.T) {
 	}
 	if strings.Contains(currency, "'unsupported', 'pending')") {
 		t.Fatal("currency totals still omit only the pre-unlimited statuses")
+	}
+	// 合计必须包含 exhausted（0 与负数是真实余额），排除 unknown / disabled
+	// （它们没有可信数字）。只看 WHERE 门槛这一段：排序子句里本来就有
+	// 'exhausted'（代表行优先级），不能拿整段查询去判断。
+	currencyWhere := currency[strings.Index(currency, "WHERE v.effective_balance_num IS NOT NULL"):]
+	currencyWhere = currencyWhere[:strings.Index(currencyWhere, "ORDER BY")]
+	for _, want := range []string{"'unknown', 'disabled'"} {
+		if !strings.Contains(currencyWhere, want) {
+			t.Fatalf("currency totals must skip unknown/disabled rows, missing %q", want)
+		}
+	}
+	if strings.Contains(currencyWhere, "'exhausted'") {
+		t.Fatal("currency totals must not exclude exhausted rows: a depleted balance is a real reading")
+	}
+}
+
+// TestUpstreamMonitorProbeDisabledStatus 守住「自动检测关闭」的账号落 disabled：
+// 它既不是 unsupported（会让人去查上游），也不是 failed；余额数值照常带出，
+// 手动「立即读取」的结果仍能看见。
+func TestUpstreamMonitorProbeDisabledStatus(t *testing.T) {
+	for name, cte := range map[string]string{
+		"list":     upstreamMonitorListCTE,
+		"overview": upstreamMonitorOverviewCTE,
+	} {
+		if !strings.Contains(cte, "THEN 'disabled'") {
+			t.Fatalf("%s CTE does not map a disabled probe to the disabled status", name)
+		}
+		if !strings.Contains(cte, "upstream_billing_probe_enabled") {
+			t.Fatalf("%s CTE does not read the probe-enabled flag", name)
+		}
+	}
+	// 采样器读到的是同一份口径：disabled 的账号没有「当前余额」可采。
+	snapshots := upstreamMonitorProbeSnapshotsQuery
+	for _, want := range []string{
+		"THEN 'disabled'",
+		"upstream_billing_probe_enabled",
+		// unknown / disabled 没有可信数字，金额必须置空，绝不能拿去采样。
+		"'unknown', 'disabled'",
+	} {
+		if !strings.Contains(snapshots, want) {
+			t.Fatalf("ListProbeSnapshots query missing %q", want)
+		}
+	}
+	// exhausted 的余额是真实读数（0 或负数），必须照常带出。
+	if strings.Contains(snapshots, "'exhausted'") {
+		t.Fatal("ListProbeSnapshots must not exclude exhausted rows: a depleted balance is a real reading")
 	}
 }

@@ -62,6 +62,14 @@ const (
 	UpstreamBalanceStatusFailed      = "failed"
 	UpstreamBalanceStatusUnsupported = "unsupported"
 	UpstreamBalanceStatusUnknown     = "unknown"
+	// UpstreamBalanceStatusExhausted 表示探测成功、读到了明确的剩余金额，而金额
+	// <= 0（余额为 0 或已经欠费透支）。它不是 failed：上游好好地回答了「你还剩
+	// 多少钱」，只是答案是「没了」或「负数」。
+	UpstreamBalanceStatusExhausted = "exhausted"
+	// UpstreamBalanceStatusDisabled 表示这个账号压根没开自动探测，因此没有任何
+	// 余额可读。它必须与 unknown（开了探测但一个可信数字都没读到）分开：前者
+	// 不需要排障，后者需要。
+	UpstreamBalanceStatusDisabled = "disabled"
 )
 
 // UpstreamMonitorFilter is the account list query. Empty strings mean "all".
@@ -175,6 +183,9 @@ type UpstreamMonitorOverview struct {
 	Stale          int64                    `json:"stale"`
 	Failed         int64                    `json:"failed"`
 	Unsupported    int64                    `json:"unsupported"`
+	// Exhausted 是余额读到了、且 <= 0（用尽或欠费）的账号数。它不计入 Healthy：
+	// 探测成功了，但账号已经没钱，往往已经被自动停调，是最该被看见的一档。
+	Exhausted      int64                    `json:"exhausted,omitempty"`
 	RateKnown      int64                    `json:"rate_known"`
 	RateChanges24h int64                    `json:"rate_changes_24h"`
 	Currencies     []UpstreamCurrencyTotal  `json:"currencies"`
@@ -814,7 +825,9 @@ func normalizeUpstreamMonitorFilter(filter UpstreamMonitorFilter) UpstreamMonito
 	switch strings.TrimSpace(filter.BalanceStatus) {
 	case "", "all":
 		filter.BalanceStatus = ""
-	case UpstreamBalanceStatusOK, UpstreamBalanceStatusUnlimited, UpstreamBalanceStatusPending, UpstreamBalanceStatusStale, UpstreamBalanceStatusFailed, UpstreamBalanceStatusUnsupported, UpstreamBalanceStatusUnknown:
+	case UpstreamBalanceStatusOK, UpstreamBalanceStatusUnlimited, UpstreamBalanceStatusPending,
+		UpstreamBalanceStatusStale, UpstreamBalanceStatusFailed, UpstreamBalanceStatusUnsupported,
+		UpstreamBalanceStatusUnknown, UpstreamBalanceStatusExhausted, UpstreamBalanceStatusDisabled:
 		filter.BalanceStatus = strings.TrimSpace(filter.BalanceStatus)
 	default:
 		filter.BalanceStatus = ""
@@ -840,14 +853,18 @@ func normalizeUpstreamMonitorFilter(filter UpstreamMonitorFilter) UpstreamMonito
 // finalize converts the stored "ok" into "stale" once its freshness window has
 // elapsed, so the page shows the same status the account list shows. Unlimited
 // rows (no finite balance, only used amount) age the same way: their used figure
-// must not look current forever.
+// must not look current forever. Exhausted rows age too: "余额已用尽" is a reading
+// from a moment in time, not a permanent fact, and the account may have been
+// topped up since.
 func (a *UpstreamMonitorAccount) finalize(now time.Time) {
 	if a.BalanceStatus == "" {
 		a.BalanceStatus = UpstreamBalanceStatusUnknown
 	}
-	if (a.BalanceStatus == UpstreamBalanceStatusOK || a.BalanceStatus == UpstreamBalanceStatusUnlimited) &&
-		a.BalanceFreshTo != nil && now.After(*a.BalanceFreshTo) {
-		a.BalanceStatus = UpstreamBalanceStatusStale
+	switch a.BalanceStatus {
+	case UpstreamBalanceStatusOK, UpstreamBalanceStatusUnlimited, UpstreamBalanceStatusExhausted:
+		if a.BalanceFreshTo != nil && now.After(*a.BalanceFreshTo) {
+			a.BalanceStatus = UpstreamBalanceStatusStale
+		}
 	}
 }
 
@@ -878,7 +895,11 @@ func buildUpstreamSampleWrites(snapshots []UpstreamProbeSnapshot, states map[int
 		}
 		if snapshot.BalanceStatus == UpstreamBalanceStatusFailed ||
 			snapshot.BalanceStatus == UpstreamBalanceStatusUnsupported ||
-			snapshot.BalanceStatus == UpstreamBalanceStatusPending {
+			snapshot.BalanceStatus == UpstreamBalanceStatusPending ||
+			snapshot.BalanceStatus == UpstreamBalanceStatusUnknown ||
+			snapshot.BalanceStatus == UpstreamBalanceStatusDisabled {
+			// unknown / disabled 没有可信金额可采（哨兵不是余额，没开探测压根没读），
+			// 采进去会让趋势与告警拿一个假数字当余额。
 			balanceOK = false
 		}
 		rate, rateOK := ParseUpstreamMonitorNumber(snapshot.RateText)
@@ -1123,11 +1144,13 @@ func ParseUpstreamUsageSummary(raw string) *UpstreamUsageSummary {
 	if err := json.Unmarshal([]byte(raw), &stored); err != nil {
 		return nil
 	}
-	if stored.Status != UpstreamBillingProbeStatusOK && stored.Status != UpstreamBillingProbeStatusUnlimited {
+	if stored.Status != UpstreamBillingProbeStatusOK &&
+		stored.Status != UpstreamBillingProbeStatusUnlimited &&
+		stored.Status != UpstreamBillingProbeStatusExhausted {
 		// Preserve the previously observed plan_name across non-ok snapshots
-		// (failed/pending/unsupported/stale) so the operations table keeps
-		// showing the token/plan label without exposing stale quota windows.
-		// buildUpstreamUsageAlerts only alerts on status == "ok".
+		// (failed/pending/unsupported/stale/unknown/disabled) so the operations
+		// table keeps showing the token/plan label without exposing stale quota
+		// windows. buildUpstreamUsageAlerts only alerts on status == "ok".
 		if planName := strings.TrimSpace(stored.Data.PlanName); planName != "" {
 			return &UpstreamUsageSummary{
 				PlanName:   planName,
@@ -1186,15 +1209,21 @@ func ParseUpstreamUsageSummary(raw string) *UpstreamUsageSummary {
 	// Quota-limited keys report one window at the top level instead of a list.
 	if summary.MinRemainingPct == nil && summary.Limit != nil && *summary.Limit > 0 {
 		if summary.Used != nil {
+			// 透支原样保留：remaining 变负数时页面要能显示「-$3.20」，clamp 到 0
+			// 会把「欠费」显示成「剩 0」，与「已因余额停调」自相矛盾。百分比仍钳
+			// 到 0，因为负的剩余百分比没有可读含义。
 			remaining := *summary.Limit - *summary.Used
-			if remaining < 0 {
-				remaining = 0
+			pct := 0.0
+			if remaining > 0 {
+				pct = remaining / *summary.Limit * 100
 			}
-			pct := remaining / *summary.Limit * 100
 			summary.Remaining = &remaining
 			summary.MinRemainingPct = &pct
 		} else if summary.Remaining != nil {
-			pct := *summary.Remaining / *summary.Limit * 100
+			pct := 0.0
+			if *summary.Remaining > 0 {
+				pct = *summary.Remaining / *summary.Limit * 100
+			}
 			summary.MinRemainingPct = &pct
 		}
 	}

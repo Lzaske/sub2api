@@ -20,10 +20,12 @@ import (
 
 type upstreamBillingProbeAccountRepo struct {
 	AccountRepository
-	mu          sync.Mutex
-	accounts    map[int64]*Account
-	updates     map[int64][]map[string]any
-	bulkUpdates []AccountBulkUpdate
+	mu                sync.Mutex
+	accounts          map[int64]*Account
+	updates           map[int64][]map[string]any
+	bulkUpdates       []AccountBulkUpdate
+	schedulableCalls  []upstreamBillingProbeSchedulableCall
+	setSchedulableErr error
 }
 
 type staleDueUpstreamBillingProbeAccountRepo struct {
@@ -152,6 +154,28 @@ func (r *upstreamBillingProbeAccountRepo) FindByExtraField(_ context.Context, ke
 		}
 	}
 	return result, nil
+}
+
+// SetSchedulable 是自动停调唯一允许的写入口（它会写 scheduler_outbox）。测试里
+// 只记录调用并改内存状态，方便断言「停调 / 恢复 / 一次都没碰」。
+func (r *upstreamBillingProbeAccountRepo) SetSchedulable(_ context.Context, id int64, schedulable bool) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	account := r.accounts[id]
+	if account == nil {
+		return ErrAccountNotFound
+	}
+	if r.setSchedulableErr != nil {
+		return r.setSchedulableErr
+	}
+	account.Schedulable = schedulable
+	r.schedulableCalls = append(r.schedulableCalls, upstreamBillingProbeSchedulableCall{ID: id, Schedulable: schedulable})
+	return nil
+}
+
+type upstreamBillingProbeSchedulableCall struct {
+	ID          int64
+	Schedulable bool
 }
 
 type upstreamBillingProbeSettingRepo struct {

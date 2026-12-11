@@ -4768,6 +4768,56 @@
                   </p>
                 </div>
 
+                <!--
+                  余额耗尽自动停调：只有探测本身成功且读到明确的剩余金额、
+                  且金额 ≤ 阈值时才停调。探测失败 / 无限额度 / 读不到数字
+                  一律不停调（不确定时不动）。
+                -->
+                <div
+                  v-if="upstreamBillingProbeForm.enabled"
+                  class="border-t border-gray-100 pt-4 dark:border-dark-700"
+                >
+                  <div class="flex items-center justify-between gap-4">
+                    <div>
+                      <label class="font-medium text-gray-900 dark:text-white">
+                        {{ t("admin.settings.upstreamBillingProbe.stopOnZeroBalance") }}
+                      </label>
+                      <p class="mt-1 text-sm text-gray-500 dark:text-gray-400">
+                        {{ t("admin.settings.upstreamBillingProbe.stopOnZeroBalanceHint") }}
+                      </p>
+                    </div>
+                    <Toggle
+                      v-model="upstreamBillingProbeForm.stop_on_zero_balance"
+                      :aria-label="t('admin.settings.upstreamBillingProbe.stopOnZeroBalance')"
+                      data-testid="upstream-billing-probe-stop-on-zero-balance"
+                    />
+                  </div>
+
+                  <div
+                    v-if="upstreamBillingProbeForm.stop_on_zero_balance"
+                    class="mt-4"
+                  >
+                    <label
+                      class="mb-2 block text-sm font-medium text-gray-700 dark:text-gray-300"
+                      for="upstream-billing-probe-stop-below-usd"
+                    >
+                      {{ t("admin.settings.upstreamBillingProbe.stopBelowUsd") }}
+                    </label>
+                    <input
+                      id="upstream-billing-probe-stop-below-usd"
+                      v-model.number="upstreamBillingProbeForm.stop_below_usd"
+                      type="number"
+                      step="0.01"
+                      class="input w-32"
+                      data-testid="upstream-billing-probe-stop-below-usd"
+                      @keydown.enter.prevent="saveUpstreamBillingProbeSettings"
+                    />
+                    <p class="mt-1.5 text-xs text-gray-500 dark:text-gray-400">
+                      {{ t("admin.settings.upstreamBillingProbe.stopBelowUsdHint") }}
+                    </p>
+                  </div>
+                </div>
+
                 <div
                   class="flex justify-end border-t border-gray-100 pt-4 dark:border-dark-700"
                 >
@@ -9158,6 +9208,11 @@ const upstreamBillingProbeSaving = ref(false);
 const upstreamBillingProbeForm = reactive({
   enabled: true,
   interval_minutes: 30,
+  // 余额为 0 / 欠费自动停调。默认开，停调阈值默认 0 美元
+  // （即「余额 ≤ 0 就停」）。老库里没有这两个键，读取时会回落成这里
+  // 的默认值，所以这两个字段在这里必须是确定值而不是 undefined。
+  stop_on_zero_balance: true,
+  stop_below_usd: 0,
 });
 
 const ollamaCloudUsageLoading = ref(true);

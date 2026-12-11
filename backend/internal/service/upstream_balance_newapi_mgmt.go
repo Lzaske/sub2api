@@ -43,7 +43,94 @@ const (
 	upstreamNewAPIMgmtMaxBodyBytes  = upstreamNewAPIProbeMaxBodyBytes
 )
 
-var errUpstreamNewAPIMgmtNotConfigured = errors.New("new-api management credentials not configured")
+var (
+	errUpstreamNewAPIMgmtNotConfigured = errors.New("new-api management credentials not configured")
+	// errUpstreamNewAPIMgmtAuth 表示管理接口本身鉴权失败（401/403）。它与「分组
+	// 表里没有这个分组」「令牌列表解析不了」是不同的事：后者是数据问题，前者是
+	// 钥匙问题，必须让排障第一眼看到，而不是被下游的 group ratio unavailable 盖住。
+	errUpstreamNewAPIMgmtAuth = errors.New("new-api management api authentication failed")
+)
+
+// upstreamNewAPIMgmtAuthError 是带可执行提示的鉴权失败错误。调用方既能通过
+// errors.Is(err, errUpstreamNewAPIMgmtAuth) 判断「钥匙不对」，又能用
+// upstreamNewAPIMgmtAuthHintFromError 取到那句提示（缺哪个 scope / 填成了
+// API Key / 该去哪里勾），不必再从错误串里猜。
+type upstreamNewAPIMgmtAuthError struct {
+	hint  string
+	codes string
+}
+
+func (e *upstreamNewAPIMgmtAuthError) Error() string {
+	return fmt.Sprintf(
+		"%s: new-api management api unavailable (%s)",
+		errUpstreamNewAPIMgmtAuth.Error(),
+		e.codes,
+	)
+}
+
+func (e *upstreamNewAPIMgmtAuthError) Unwrap() error { return errUpstreamNewAPIMgmtAuth }
+
+// upstreamNewAPIMgmtAuthHintFromError 取出鉴权失败里的可执行提示；不是鉴权失败
+// （没配凭据、上游没这个接口、网络错误）时返回空串。
+func upstreamNewAPIMgmtAuthHintFromError(err error) string {
+	if err == nil {
+		return ""
+	}
+	var authErr *upstreamNewAPIMgmtAuthError
+	if errors.As(err, &authErr) {
+		return authErr.hint
+	}
+	return ""
+}
+
+// new-api 管理接口拒绝请求时返回的应用层错误码。
+const (
+	upstreamNewAPIMgmtScopeDeniedCode       = "ACCESS_TOKEN_SCOPE_DENIED"
+	upstreamNewAPIMgmtAuthUnauthorizedCode  = "AUTH_UNAUTHORIZED"
+	upstreamNewAPIMgmtScopeDeniedDefault    = "profile:read"
+	upstreamNewAPIMgmtScopeDeniedExtraScope = "group:read"
+)
+
+// upstreamNewAPIMgmtAuthHint 把 401/403 的管理接口答复翻成一句可执行提示。
+// 没有它，页面只会看到 self=403 / groups=403，得再回去翻上游响应体才知道是
+// 令牌缺 scope 还是填错了钥匙。返回空串表示这不是鉴权失败（不是 401/403）。
+//
+// 解析的是应用层 JSON（success=false 那层）的 code 与 message_params.scope：
+// 同一个 http 码背后是完全不同的两件事，绝不能合并成一句「鉴权失败」。
+func upstreamNewAPIMgmtAuthHint(status int, body []byte) string {
+	if status != http.StatusUnauthorized && status != http.StatusForbidden {
+		return ""
+	}
+	var payload struct {
+		Code          string `json:"code"`
+		Message       string `json:"message"`
+		MessageParams struct {
+			Scope string `json:"scope"`
+		} `json:"message_params"`
+	}
+	// 响应体可能是 WAF 的 HTML，这时解析失败按「没给细节」处理，仍然给出 403 提示。
+	_ = json.Unmarshal(body, &payload)
+	switch {
+	case status == http.StatusForbidden && payload.Code == upstreamNewAPIMgmtScopeDeniedCode:
+		scope := strings.TrimSpace(payload.MessageParams.Scope)
+		if scope == "" {
+			scope = upstreamNewAPIMgmtScopeDeniedDefault
+		}
+		return fmt.Sprintf(
+			"mgmt auth failed (403 %s): access token lacks scope %q (%q may also be required); grant it under Personal settings -> Access tokens",
+			upstreamNewAPIMgmtScopeDeniedCode, scope, upstreamNewAPIMgmtScopeDeniedExtraScope)
+	case status == http.StatusUnauthorized &&
+		(payload.Code == upstreamNewAPIMgmtAuthUnauthorizedCode ||
+			strings.Contains(strings.ToLower(payload.Message), "invalid access token")):
+		return fmt.Sprintf(
+			"mgmt auth failed (401 %s): the credential is an API key (sk-); a system access token is required",
+			upstreamNewAPIMgmtAuthUnauthorizedCode)
+	case status == http.StatusForbidden:
+		return "mgmt auth failed (403): management token has no permission or is not configured"
+	default:
+		return "mgmt auth failed (401): access token is not accepted by this site"
+	}
+}
 
 // upstreamNewAPIMgmtUserResponse 是 GET /api/user/self 的响应。quota / used_quota
 // 的单位都是站点的 quota 点，需要按 /api/status 的 quota_per_unit 换算成美元。
@@ -92,6 +179,10 @@ func redactUpstreamSecret(text, secret string) string {
 // parseUpstreamNewAPIMgmtUserBalance 把管理接口的 quota / used_quota 换算成与
 // 其它余额来源相同的 USD 键。quota 是剩余额度，used_quota 是已用额度，两者
 // 同单位；这里读到的 remaining 是真实余额，不是 new-api 的 1e8 哨兵。
+//
+// quota 为 0 或负数是合法答复而不是解析失败：余额用尽、账户欠费透支正是本功能
+// 要抓的状态。旧实现 `remaining < 0` 直接当失败丢掉，把欠费账号探成了
+// 「读不到余额」，于是永远不会停调。这里原样换算成美元，绝不 clamp 到 0。
 func parseUpstreamNewAPIMgmtUserBalance(body []byte, quotaPerUnit float64, uid string) (map[string]any, error) {
 	var response upstreamNewAPIMgmtUserResponse
 	if err := json.Unmarshal(body, &response); err != nil {
@@ -109,14 +200,17 @@ func parseUpstreamNewAPIMgmtUserBalance(body []byte, quotaPerUnit float64, uid s
 		ratio, assumed = quotaPerUnit, false
 	}
 	remaining, ok := finiteUpstreamBalanceNumber(response.Data.Quota)
-	if !ok || remaining < 0 {
+	if !ok {
 		return nil, fmt.Errorf("new-api user response carries no account quota")
 	}
 	data := map[string]any{
 		"is_valid": true, "unit": "USD", "unit_assumed": assumed, "quota_per_unit": ratio,
-		"source": "mgmt_api", "wallet_status": "available", "wallet_unit": "USD",
+		"source": "mgmt_api", "wallet_unit": "USD",
 		"remaining": remaining / ratio,
 	}
+	// 余额为 0 或为负时账户钱包不是「可用」状态：写成 available 会让页面在
+	// 欠费时照旧显示绿色钱包，与「已停调」自相矛盾。
+	data["wallet_status"] = upstreamBalanceWalletStatusFor(remaining / ratio)
 	if used, hasUsed := finiteUpstreamBalanceNumber(response.Data.UsedQuota); hasUsed && used >= 0 {
 		usedUSD := used / ratio
 		data["used"] = usedUSD
@@ -212,12 +306,18 @@ func (s *UpstreamBillingProbeService) fetchNewAPIMgmtAccountBalance(
 	selfReply := s.fetchUpstreamMgmtEndpoint(ctx, account, proxyURL,
 		upstreamSiteRootURL(baseURL, upstreamNewAPIMgmtSelfPath), token, uid, upstreamNewAPIMgmtMaxBodyBytes, now)
 	codes := fmt.Sprintf("self=%d", selfReply.status)
+	authHint := ""
 	if selfReply.failure == "" && selfReply.status >= 200 && selfReply.status < 300 {
 		if data, err := parseUpstreamNewAPIMgmtUserBalance(selfReply.body, quotaPerUnit, uid); err == nil {
 			return data, codes, nil
 		} else {
 			codes = redactUpstreamSecret(codes+" parse:"+err.Error(), token)
 		}
+	} else if hint := upstreamNewAPIMgmtAuthHint(selfReply.status, selfReply.body); hint != "" {
+		// 鉴权失败单独成句，不并进下面的 user=… 码串：两个端点都 403 时，把
+		// 「缺哪个 scope」放在最前面才排得动。
+		authHint = hint
+		codes = redactUpstreamSecret(codes+" "+hint, token)
 	}
 	userReply := s.fetchUpstreamMgmtEndpoint(ctx, account, proxyURL,
 		upstreamSiteRootURL(baseURL, upstreamNewAPIMgmtUserPath+url.PathEscape(uid)), token, uid, upstreamNewAPIMgmtMaxBodyBytes, now)
@@ -228,9 +328,21 @@ func (s *UpstreamBillingProbeService) fetchNewAPIMgmtAccountBalance(
 		} else {
 			codes = redactUpstreamSecret(codes+" parse:"+err.Error(), token)
 		}
+	} else if authHint == "" {
+		if hint := upstreamNewAPIMgmtAuthHint(userReply.status, userReply.body); hint != "" {
+			authHint = hint
+			codes = redactUpstreamSecret(codes+" "+hint, token)
+		}
 	}
 	if userReply.failure != "" {
 		codes += " " + userReply.failure
 	}
-	return nil, codes, fmt.Errorf("new-api management api unavailable (%s)", redactUpstreamSecret(codes, token))
+	failure := fmt.Errorf("new-api management api unavailable (%s)", redactUpstreamSecret(codes, token))
+	if authHint != "" {
+		// 用一个带提示的错误类型包一层：调用方 errors.Is(err, errUpstreamNewAPIMgmtAuth)
+		// 就能把「钥匙不对」和「上游没这个接口」分开（前者不该触发余额侧的重试退避），
+		// upstreamNewAPIMgmtAuthHintFromError 还能拿到那句可执行提示。
+		failure = &upstreamNewAPIMgmtAuthError{hint: authHint, codes: redactUpstreamSecret(codes, token)}
+	}
+	return nil, codes, failure
 }

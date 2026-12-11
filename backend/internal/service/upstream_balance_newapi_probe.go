@@ -3,6 +3,7 @@ package service
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"math"
@@ -200,7 +201,9 @@ func parseUpstreamNewAPIUsageResponse(body []byte, quotaPerUnit float64) (map[st
 	if hasUserQuota {
 		if balance, ok := amount(usage.UserQuota.TotalAvailable); ok {
 			data["wallet_balance"] = balance
-			data["wallet_status"] = "available"
+			// 钱包读到了 <= 0 就不是「可用」：写成 available 会让页面在欠费时照旧
+			// 显示绿色钱包，与「已因余额停调」自相矛盾。
+			data["wallet_status"] = upstreamBalanceWalletStatusFor(balance)
 			data["wallet_unit"] = "USD"
 		}
 		if used, ok := amount(usage.UserQuota.TotalUsed); ok {
@@ -258,7 +261,9 @@ func parseUpstreamNewAPILegacyAccountBalance(subscriptionBody, usageBody []byte)
 		}
 	}
 	data["quota_used"] = used
-	data["remaining"] = math.Max(hardLimit-used, 0)
+	// 透支原样保留：used 超过 hard_limit 时 remaining 是负数，那正是「欠费」的
+	// 真实读数。clamp 到 0 会把「欠了 $3.20」显示成「剩 $0」，停调理由也就没了。
+	data["remaining"] = hardLimit - used
 	if accessUntil, ok := finiteUpstreamBalanceNumber(subscription.AccessUntil); ok && accessUntil > 0 {
 		if formatted, ok := upstreamUnixSecondsToRFC3339(accessUntil); ok {
 			data["expires_at"] = formatted
@@ -325,7 +330,8 @@ func mergeUpstreamNewAPILegacyAccountBalance(data, legacy map[string]any) {
 	if balance, ok := legacy["remaining"].(float64); ok {
 		data["wallet_balance"] = balance
 		data["wallet_unit"] = "USD"
-		data["wallet_status"] = "available"
+		// legacy 账单同样可能透支：<= 0 的钱包不能写成 available。
+		data["wallet_status"] = upstreamBalanceWalletStatusFor(balance)
 	}
 	if used, ok := legacy["quota_used"].(float64); ok {
 		data["wallet_used"] = used
@@ -441,7 +447,32 @@ func (s *UpstreamBillingProbeService) fallbackBalanceNewAPI(
 	usageReply := s.fetchUpstreamProbeEndpoint(ctx, account, proxyURL,
 		upstreamSiteRootURL(baseURL, upstreamNewAPIUsagePath), upstreamNewAPIProbeMaxBodyBytes, true, now)
 	if upstreamProbeEndpointRejected(usageReply.status) {
-		// Key 被拒或要求退避：不再拿同一个 Key 去打 legacy 账单。
+		// 推理 Key 被拒或要求退避：不再拿同一把 Key 打 legacy 账单。
+		//
+		// 但账户管理接口用的是另一把钥匙（newapi_mgmt_token）：它与推理 Key 的
+		// 失效是两回事，账号可能只是欠费、Key 本身好好的。因此这里仍然试一次
+		// 管理接口读 quota——只试一次，失败就原样退回，不换端点、不重试，
+		// 避免在退避窗口里打出重试风暴。
+		mgmt, _, mgmtErr := s.fetchNewAPIMgmtAccountBalance(ctx, account, proxyURL, baseURL, quotaPerUnit, now)
+		if mgmtErr == nil {
+			return upstreamBalanceReply{
+				status: http.StatusOK,
+				kind:   upstreamKindNewAPI,
+				data:   mgmt,
+			}, nil
+		}
+		// 两把钥匙都没读出余额。推理 Key 被拒（401/403）说明站点确实有这个端点，
+		// 只是我们的钥匙不够用：这是「认得站点、读不到数字」，落 unknown 而不是
+		// unsupported（后者会让人以为站点压根不支持余额读取）。
+		// 429 是退避而不是鉴权问题，保持原来的 unsupported 口径。
+		if usageReply.status == http.StatusUnauthorized || usageReply.status == http.StatusForbidden {
+			return upstreamBalanceReply{
+				status:  usageReply.status,
+				kind:    upstreamKindNewAPI,
+				failure: upstreamBalanceUnknownReason,
+				note:    upstreamBalanceUnknownNote(mgmtErr, usageReply.status),
+			}, nil
+		}
 		return primary, nil
 	}
 	if usageReply.failure == "" && usageReply.status >= 200 && usageReply.status < 300 {
@@ -476,11 +507,22 @@ func (s *UpstreamBillingProbeService) fallbackBalanceNewAPI(
 	// token_usage 不能给出余额（旧 one-api 没有该端点，或站点关闭 token 统计）：
 	// 先试账户管理 API（有凭据时），再用 legacy 账单的账号级余额兜底。后者是
 	// OpenAI 兼容账单契约，因此把 kind 记为 openai_compatible，不冒充 newapi。
-	if mgmt, _, mgmtErr := s.fetchNewAPIMgmtAccountBalance(ctx, account, proxyURL, baseURL, quotaPerUnit, now); mgmtErr == nil {
+	mgmt, _, mgmtErr := s.fetchNewAPIMgmtAccountBalance(ctx, account, proxyURL, baseURL, quotaPerUnit, now)
+	if mgmtErr == nil {
 		return upstreamBalanceReply{
 			status: http.StatusOK,
 			kind:   upstreamKindNewAPI,
 			data:   mgmt,
+		}, nil
+	}
+	// 管理接口认得我们、只是令牌没权限：站点支持余额读取，我们只是读不到数字。
+	// 落 unknown 并带上可执行提示（缺哪个 scope / 填成了 API Key），绝不停调。
+	if hint := upstreamNewAPIMgmtAuthHintFromError(mgmtErr); hint != "" {
+		return upstreamBalanceReply{
+			status:  http.StatusOK,
+			kind:    upstreamKindNewAPI,
+			failure: upstreamBalanceUnknownReason,
+			note:    hint,
 		}, nil
 	}
 	if legacy, sentinel, err := s.fetchNewAPILegacyAccountBalance(ctx, account, proxyURL, baseURL, now); err == nil {
@@ -499,9 +541,10 @@ func (s *UpstreamBillingProbeService) fallbackBalanceNewAPI(
 }
 
 // fetchNewAPILegacyAccountBalance 读取 legacy subscription 与 usage 对。第二个
-// 返回值报告这份账单是不是 new-api 的 1e8 不限额哨兵：哨兵不是余额，但也不能
-// 当成探测失败——它证明站点是 new-api 的无限额度套餐，因此返回一份只带
-// unlimited 与已用金额的数据，让读取侧显示「无限额度」而不是 unsupported。
+// 返回值报告这份账单是不是 new-api 的 1e8 哨兵：哨兵不是余额，但也不能当成
+// 探测失败——它证明站点是 new-api，因此返回一份只带已用金额、标记
+// suspected_sentinel 的数据，让状态落 unknown（需要人工确认），而不是
+// unsupported，更不是 unlimited。
 func (s *UpstreamBillingProbeService) fetchNewAPILegacyAccountBalance(
 	ctx context.Context,
 	account *Account,
@@ -515,7 +558,7 @@ func (s *UpstreamBillingProbeService) fetchNewAPILegacyAccountBalance(
 	}
 	sentinel := upstreamLegacyBillingIsNewAPISentinel(subscriptionReply.body)
 	var usageBody []byte
-	// 哨兵也要读 usage：它能给出已用金额，这是无限额度行唯一可展示的数字。
+	// 哨兵也要读 usage：它能给出已用金额，这是哨兵行唯一可展示的数字。
 	if sentinel || upstreamLegacySubscriptionUsable(subscriptionReply.body) {
 		usageReply := s.fetchUpstreamProbeEndpoint(ctx, account, proxyURL,
 			buildOpenAIEndpointURL(baseURL, upstreamLegacyUsagePath), upstreamNewAPIProbeMaxBodyBytes, true, now)
@@ -530,14 +573,40 @@ func (s *UpstreamBillingProbeService) fetchNewAPILegacyAccountBalance(
 	return data, false, err
 }
 
-// upstreamNewAPILegacySentinelBalance 把不限额哨兵读成 unlimited 余额：不编造
-// remaining / wallet_balance（哨兵的数字不是余额），只保留 usage 端点报出的
-// 已用金额。
+// upstreamBalanceUnknownNote 组装「站点认得、余额读不到」时的可执行提示。
+//
+// 优先用管理接口的鉴权提示（缺哪个 scope / 填成了 API Key / 该去哪里勾）——
+// 那是主人真正要动手的地方；没有管理接口提示时退一步说明「推理 Key 被拒」，
+// 免得只留一个没头没尾的 unknown。
+func upstreamBalanceUnknownNote(mgmtErr error, usageStatus int) string {
+	if hint := upstreamNewAPIMgmtAuthHintFromError(mgmtErr); hint != "" {
+		return hint
+	}
+	if errors.Is(mgmtErr, errUpstreamNewAPIMgmtNotConfigured) {
+		return fmt.Sprintf(
+			"inference key rejected (%d); no management token configured, so the account balance cannot be read",
+			usageStatus,
+		)
+	}
+	return fmt.Sprintf(
+		"inference key rejected (%d) and the management api is unavailable; the account balance could not be read",
+		usageStatus,
+	)
+}
+
+// upstreamNewAPILegacySentinelBalance 把 legacy 账单读到的 1e8 哨兵原样记下来，
+// 不编造 remaining / wallet_balance（哨兵的数字不是余额）。
+//
+// 哨兵本身不能判「不限额」：它是 new-api 的占位数字，不是额度。判 unlimited 至少
+// 还要一个显式信号（/api/usage/token/ 的 unlimited_quota=true，或管理接口确认），
+// 而这条路径上那些信号都已经读不到了。因此只标 suspected_sentinel，让状态落
+// unknown：读不到可信余额，绝不停调，页面提示需要人工确认。
 func upstreamNewAPILegacySentinelBalance(usageBody []byte) map[string]any {
 	data := map[string]any{
-		"is_valid":      true,
-		"unit":          "USD",
-		"unlimited":     true,
+		"is_valid":           true,
+		"unit":               "USD",
+		"suspected_sentinel": true,
+		// 账户钱包未授权：哨兵没有给出任何账户余额，不能写成 available。
 		"wallet_status": "forbidden",
 	}
 	if len(usageBody) > 0 {

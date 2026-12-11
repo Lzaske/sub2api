@@ -97,7 +97,10 @@
           </p>
           <p class="mt-2 text-xs tabular-nums text-gray-500 dark:text-dark-400">
             {{ t('admin.upstreamMonitor.status.stale') }} {{ overview?.stale ?? 0 }} · {{ t('admin.upstreamMonitor.status.failed') }} {{ overview?.failed ?? 0 }} ·
-            {{ t('admin.upstreamMonitor.status.unsupported') }} {{ overview?.unsupported ?? 0 }}<template v-if="(overview?.pending ?? 0) > 0">
+            {{ t('admin.upstreamMonitor.status.unsupported') }} {{ overview?.unsupported ?? 0 }}
+            <template v-if="(overview?.exhausted ?? 0) > 0">
+              · {{ t('admin.upstreamMonitor.status.exhausted') }} {{ overview?.exhausted }}</template
+            ><template v-if="(overview?.pending ?? 0) > 0">
               · {{ t('admin.upstreamMonitor.pendingShort') }} {{ overview?.pending }}</template>
           </p>
         </article>
@@ -1170,6 +1173,8 @@ const statusItems = computed(() => [
   { label: t('admin.upstreamMonitor.status.failed'), value: 'failed' },
   { label: t('admin.upstreamMonitor.status.unsupported'), value: 'unsupported' },
   { label: t('admin.upstreamMonitor.status.unknown'), value: 'unknown' },
+  { label: t('admin.upstreamMonitor.status.exhausted'), value: 'exhausted' },
+  { label: t('admin.upstreamMonitor.status.disabled'), value: 'disabled' },
 ])
 const platformItems = computed(() => [
   { label: t('admin.upstreamMonitor.filters.allPlatforms'), value: 'all' },
@@ -1212,13 +1217,17 @@ const columns = computed<Column[]>(() => [
 const moneySymbols: Record<string, string> = { USD: '$', CNY: '¥', EUR: '€', GBP: '£' }
 // 无限套餐的余额列只显示「无限额度」，不拼接已用金额（主人 m138/#928 要求）；
 // used 仍照旧写在快照里，供排查与 CSV 导出使用。
+// 负数（欠费透支）要显示成 -$3.20 而不是 $-3.20：符号放货币符号前面，
+// 读起来才像「欠了 3.2 美元」，而不是一个格式错误的金额。
 function formatMoney(value: number, unit?: string): string {
   if (!Number.isFinite(value)) return '—'
   const normalized = String(unit || '').trim().toUpperCase()
   const amount = Math.abs(value) >= 1000
     ? value.toLocaleString(undefined, { maximumFractionDigits: 2 })
     : value.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 4 })
-  return moneySymbols[normalized] ? `${moneySymbols[normalized]}${amount}` : `${amount} ${normalized}`.trim()
+  const symbol = moneySymbols[normalized]
+  if (!symbol) return `${amount} ${normalized}`.trim()
+  return value < 0 ? `-${symbol}${amount.slice(1)}` : `${symbol}${amount}`
 }
 
 function formatPct(value: number): string {
@@ -1260,6 +1269,8 @@ function statusLabel(status: string): string {
     failed: 'admin.upstreamMonitor.status.failed',
     unsupported: 'admin.upstreamMonitor.status.unsupported',
     unknown: 'admin.upstreamMonitor.status.unknown',
+    exhausted: 'admin.upstreamMonitor.status.exhausted',
+    disabled: 'admin.upstreamMonitor.status.disabled',
   }
   const key = labels[status]
   return key ? t(key) : status
@@ -1271,6 +1282,11 @@ function statusBadgeClass(status: string): string {
   if (status === 'pending') return 'badge badge-primary'
   if (status === 'failed') return 'badge badge-danger'
   if (status === 'stale') return 'badge badge-warning'
+  // 额度耗尽比「读取失败」更需要人看：账户可能已经在欠费扣款，
+  // 但它的颜色要和 failed 区分开，所以用紫色而不是红色。
+  if (status === 'exhausted') return 'badge badge-purple'
+  // disabled = 压根没开探测，是配置状态不是故障，灰色即可。
+  if (status === 'disabled') return 'badge badge-gray'
   return 'badge badge-gray'
 }
 
